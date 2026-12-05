@@ -7032,6 +7032,38 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// Compare two routed projections with one stacked projection, followed by SwiGLU.
+struct test_mul_mat_id_qwen_pair : public test_mul_mat_id {
+    const bool packed;
+
+    test_mul_mat_id_qwen_pair(ggml_type type_a, bool packed)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, packed ? 1024 : 512, 512, 2048), packed(packed) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",qwen_pair=1," + VAR_TO_STR(packed);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN_MMID_PAIR";
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        return test_mul_mat_id::op_flops(t) * (packed ? 1 : 2);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * up = test_mul_mat_id::build_graph(ctx);
+        if (packed) {
+            return ggml_swiglu(ctx, up);
+        }
+        ggml_tensor * gate_weights = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(gate_weights, "gate_weights");
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_weights, up->src[1], up->src[2]);
+        return ggml_swiglu_split(ctx, up, gate);
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -14429,6 +14461,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, 512, 2048));
     }
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        for (bool packed : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_qwen_pair(type_a, packed));
+        }
+    }
 
     // One very large one to trigger a code path in CUDA requiring >1 pass over expert IDs due to shared memory limits:
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 16, false, 32, 65536, 256));
@@ -16357,6 +16394,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Routed up/gate prefill with broadcast activations.
     for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, 512, 2048));
+    }
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        for (bool packed : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_qwen_pair(type_a, packed));
+        }
     }
 
     // qwen3-30b-a3b

@@ -2959,21 +2959,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                               const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
-            bool pin_mmqid_subgroup = false;
+            add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
+            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin);
+
             if (key.mul_mat_id && device->architecture == AMD_RDNA3 &&
                     (key.type_a == GGML_TYPE_IQ2_XS || key.type_a == GGML_TYPE_IQ2_S) &&
-                    getenv("GGML_VK_TRY_IQ2_MMID_BN16") != nullptr) {
+                    getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr) {
                 std::vector<vk_tile_config> narrow;
                 add_narrow_n_cm1_tile(narrow, key.type_a, 16);
                 if (!narrow.empty() && ggml_vk_matmul_shmem_support(device, narrow[0].warptile, true, key.type_a)) {
-                    // Routed tiles use the compact expert map, not the dense narrow-N selector.
+                    // Keep the default map for every other routed shape and for fallback.
                     narrow[0].narrow_n_max = 0;
-                    tc = std::move(narrow);
-                    pin_mmqid_subgroup = true;
+                    key.qwen_bn16 = true;
+                    create_mm_pipelines(key, narrow, name + "_qwen_bn16", len, data, pc_size, pc, cm1_spec, false, true, 0, true, true);
                 }
             }
-            add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin || pin_mmqid_subgroup);
         };
         auto cm1_create_quant = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                     const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
@@ -7202,9 +7202,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false) {
+        bool mul_mat_id = false, bool stream_k = false, bool qwen_bn16 = false) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, qwen_bn16};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -8786,6 +8786,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     GGML_ASSERT(mmp_map != nullptr);
 
+    // Match the hot Qwen gate/up shape only. Dequantized and non-broadcast inputs keep the default map.
+    const bool qwen_iq2_shape = ctx->device->architecture == AMD_RDNA3 &&
+            (src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) &&
+            ne01 == 512 && ne00 == 2048 && n_as == 256 && src0->ne[3] == 1 &&
+            nei0 == 8 && nei1 == 512 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            src1->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == 512 && ne13 == 1 &&
+            ggml_is_contiguous(src1) && !qx_needs_dequant;
+    if (qwen_iq2_shape && getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr) {
+        const auto * narrow = ggml_vk_get_mul_mat_mat_pipeline_map(
+                ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, true);
+        if (narrow != nullptr) {
+            mmp_map = narrow;
+        }
+    }
     // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
     const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
     const bool y_needs_k_padding = ne10 != y_staged_row_stride;
@@ -8806,6 +8820,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    if (qwen_iq2_shape && getenv("GGML_VK_TRACE_QWEN_MMID") != nullptr) {
+        static std::once_flag trace_xs_once;
+        static std::once_flag trace_s_once;
+        auto & trace_once = src0->type == GGML_TYPE_IQ2_XS ? trace_xs_once : trace_s_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: Qwen MMID A=" << ggml_type_name(src0->type)
+                      << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
+                      << " m=" << ne01 << " k=" << ne00 << " experts=" << n_as
+                      << " used=" << nei0 << " tokens=" << nei1
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << bn
+                      << " max_tiles=" << max_tiles << " row_ids_offset=" << row_ids_offset
+                      << " row_map_words=" << row_map_words << std::endl;
+        });
     }
     const uint64_t x_ne = ggml_nelements(src0);
     const uint64_t y_ne = (uint64_t)y_staged_row_stride * ne11 * ne12 * ne13;
