@@ -20,7 +20,9 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 #define HEAD_SIZE 128
 #define WG_SIZE   256
 #define BK        64
+#ifndef BT
 #define BT        8
+#endif
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
 

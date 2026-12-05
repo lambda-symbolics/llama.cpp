@@ -15957,6 +15957,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Qwen prefill: token/key tile tails, shared masks, and a 128k context pooled by four.
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int bs : {31, 32, 33, 65}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 1091, bs, 2, 1, type_K));
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 1091, bs, 2, 2, type_K));
+        }
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32769, 33, 1, 1, type_K));
+    }
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16719,6 +16727,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // Qwen indexer keys pooled by four at 128k context, with the production prefill microbatch.
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 512, 1, 1, type_K));
+    }
     // top_k_mask, Flash-Next QSA shapes: 512 pools of 4 + a 3-cell tail, and DSA shapes: 2048 cells
     for (int64_t n_kv : { 18432, 131072 }) {
         for (int64_t nb : { 1, 2048 }) {
