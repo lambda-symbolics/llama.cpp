@@ -7609,6 +7609,18 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+    static const bool try_q5_tail_tile = getenv("GGML_VK_TRY_Q5_TAIL_TILE") != nullptr;
+    if (try_q5_tail_tile && ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_int_support &&
+            mmp_type_a == GGML_TYPE_Q5_K && mmp_type_b == GGML_TYPE_Q8_1 && ne01 == 260 && ne11 == 512 && ne10 == 8192 &&
+            pipeline->wg_denoms[0] == 128 && pipeline->wg_denoms[1] == 128) {
+        // The middle tile gives the final four rows a 64-row tile instead of 128 rows.
+        for (const auto & candidate : *mmp_map) {
+            if (candidate.unaligned->wg_denoms[0] == 64 && candidate.unaligned->wg_denoms[1] == 64) {
+                pipeline = candidate.unaligned;
+                break;
+            }
+        }
+    }
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
@@ -7619,6 +7631,16 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (needs_64b_indexing) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    if (src0->type == GGML_TYPE_Q5_K && ne01 == 260 && ne11 == 512 && ne10 == 8192 &&
+            getenv("GGML_VK_TRACE_Q5_TAIL_TILE") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: Q5 tail pipeline=" << pipeline->name
+                      << " B=" << ggml_type_name(y_kernel_type)
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
+                      << " split_k=" << split_k << std::endl;
+        });
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
