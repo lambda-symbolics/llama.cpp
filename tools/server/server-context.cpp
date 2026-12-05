@@ -367,7 +367,8 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft,
+                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id));
         if (cur == nullptr) {
             return false;
         }
@@ -1645,6 +1646,7 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->n_swa_reuse = n_swa_reuse;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1689,6 +1691,11 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_maintenance([this]() {
+            if (prompt_cache) {
+                prompt_cache->maintain();
+            }
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -1869,9 +1876,9 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+        prompt_cache->protect(slot.prompt, task.tokens, lora);
+        slot.prompt_save(*prompt_cache);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
@@ -1889,6 +1896,7 @@ private:
             }
         }
 
+        prompt_cache->unprotect();
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);

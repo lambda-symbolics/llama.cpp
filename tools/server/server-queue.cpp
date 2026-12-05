@@ -312,6 +312,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
 
         // this will run the main inference process for all slots
         const int64_t t_update_slots = ggml_time_ms();
+        if (callback_maintenance) {
+            callback_maintenance();
+        }
         callback_update_slots();
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
@@ -338,9 +341,13 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 }
                 req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
-                condition_tasks.wait(lock, [&]{
-                    return (!running || req_stop_sleeping);
-                });
+                while (!condition_tasks.wait_for(lock, max_wait_time, [&]{ return !running || req_stop_sleeping; })) {
+                    lock.unlock();
+                    if (callback_maintenance) {
+                        callback_maintenance();
+                    }
+                    lock.lock();
+                }
                 if (!running) { // may changed during sleep
                     break; // terminate
                 }
@@ -363,6 +370,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     break; // new task arrived or terminate
                 }
                 // otherwise, loop again to check sleeping condition
+                lock.unlock();
+                if (callback_maintenance) {
+                    callback_maintenance();
+                }
             }
         }
     }

@@ -1086,6 +1086,86 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_prompt_cache_lru(testing & t) {
+    server_prompt_cache cache(-1, 0);
+    server_prompt empty;
+    auto prompt = [](llama_tokens tokens) {
+        return server_prompt{server_tokens(std::move(tokens), false), {}, {}};
+    };
+    const auto a = prompt({1, 2, 3});
+    const auto b = prompt({4, 5, 6});
+    const auto c = prompt({7, 8, 9});
+    cache.alloc(a, 16, 0);
+    cache.alloc(b, 16, 0);
+    t.assert_true("probe hit", cache.has_better(empty, a.tokens, {}));
+    t.assert_true("probe does not promote", cache.states.front().prompt.tokens.get_tokens() == a.tokens.get_tokens());
+    cache.touch(cache.states.begin()); // same promotion operation as a successful restore
+    t.assert_true("hit promotes", cache.states.back().prompt.tokens.get_tokens() == a.tokens.get_tokens());
+    cache.limit_size = 32;
+    cache.alloc(c, 16, 0);
+    t.assert_true("victim is B, not recently hit A", cache.states.front().prompt.tokens.get_tokens() == a.tokens.get_tokens());
+    cache.protect(empty, a.tokens, {});
+    cache.alloc(b, 16, 0);
+    t.assert_true("outgoing save preserves admitted A", cache.states.front().prompt.tokens.get_tokens() == a.tokens.get_tokens());
+    cache.limit_size = 16;
+    t.assert_true("cannot evict sole winner for outgoing save", cache.alloc(c, 16, 0) == nullptr);
+    t.assert_equal("winner survives", (size_t) 1, cache.states.size());
+    cache.unprotect();
+    cache.limit_size = 0;
+    const auto branch = prompt({1, 2, 8});
+    t.assert_true("retain partial-hit branch", cache.alloc(branch, 16, 0) != nullptr);
+    t.assert_true("exact duplicate skipped", cache.alloc(a, 16, 0) == nullptr);
+
+    server_prompt_cache matches(-1, 0);
+    matches.alloc(a, 16, 0);
+    const auto descendant = prompt({1, 2, 3, 4, 5});
+    const auto request = prompt({1, 2, 3, 4, 5, 6});
+    matches.alloc(descendant, 16, 0);
+    int lcp = 0;
+    auto best = matches.find_better(empty, request.tokens, {}, lcp);
+    t.assert_equal("full ancestor cannot block longer full prefix", 5, lcp);
+    t.assert_true("descendant wins", best == std::prev(matches.states.end()));
+    const auto equivalent = prompt({1, 2, 3, 4, 5, 7});
+    matches.alloc(equivalent, 16, 0);
+    best = matches.find_better(empty, request.tokens, {}, lcp);
+    t.assert_true("equal useful LCP prefers MRU", best == std::prev(matches.states.end()));
+    auto * unusable = matches.alloc(prompt({1, 2, 3, 4, 5, 6, 8}), 16, 0, 6);
+    best = matches.find_better(empty, request.tokens, {}, lcp);
+    t.assert_true("longer unusable recurrent state cannot win", &*best != unusable);
+    auto with_checkpoint = prompt({1, 2, 3, 4, 5, 6, 8});
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens = 6;
+    ckpt->pos_min = 0;
+    ckpt->pos_max = 5;
+    with_checkpoint.checkpoints.push_back(ckpt);
+    matches.alloc(with_checkpoint, 16, 0, 6);
+    best = matches.find_better(empty, request.tokens, {}, lcp);
+    t.assert_true("checkpoint makes otherwise unusable state useful", best == std::prev(matches.states.end()));
+
+    server_prompt_cache pressure(-1, 1);
+    pressure.reserve_bytes = 100;
+    size_t available = 5000;
+    int reads = 0;
+    pressure.memory_available = [&](size_t & bytes) { ++reads; bytes = available; return true; };
+    t.assert_true("admit under reserve", pressure.alloc(a, 16, 0) != nullptr);
+    pressure.update();
+    t.assert_equal("reserve mode ignores token ceiling", (size_t) 1, pressure.states.size());
+    available = 100;
+    reads = 0;
+    t.assert_true("no fictional credit for released memory", pressure.alloc(b, 16, 0) == nullptr);
+    t.assert_equal("re-read after release", 2, reads);
+    available = 5000;
+    pressure.alloc(a, 16, 0);
+    auto media = prompt({9, 8, 7});
+    media.tokens.has_mtmd = true;
+    reads = 0;
+    t.assert_true("unsized media fails closed", pressure.alloc(media, 16, 0) == nullptr);
+    t.assert_equal("media rejected before pressure eviction", 0, reads);
+    pressure.memory_available = [](size_t &) { return false; };
+    t.assert_true("missing MemAvailable rejects admission", pressure.alloc(b, 16, 0) == nullptr);
+    t.assert_true("missing MemAvailable trims unprotected cache", pressure.states.empty());
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1104,6 +1184,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("prompt_cache_lru", test_prompt_cache_lru);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);

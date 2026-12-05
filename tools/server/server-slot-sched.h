@@ -65,6 +65,7 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    llama_pos pos_min = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -78,10 +79,7 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens);
 
     std::list<server_prompt_cache_state> states;
 
@@ -91,11 +89,26 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // Linux MemAvailable floor, in bytes; zero keeps the legacy token limit.
+    size_t reserve_bytes = 0;
+    int64_t last_pressure_check = -1;
+    std::function<bool(size_t &)> memory_available;
+    const server_prompt_cache_state * protected_state = nullptr;
+    int32_t n_swa_reuse = 0;
+
+    // Pin the admitted lookup across outgoing saves and restore retries, without promotion.
+    void protect(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new);
+    void unprotect() { protected_state = nullptr; }
+    bool evict_oldest();
+    bool make_room(size_t new_bytes);
+    void maintain();
+    void touch(std::list<server_prompt_cache_state>::const_iterator it);
+
     size_t size() const;
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, llama_pos pos_min = 0);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
