@@ -2973,9 +2973,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
         auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
-            spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
+            const bool q6_dense = key.type_a == GGML_TYPE_Q6_K && !key.mul_mat_id;
+            const bool reuse_b = q6_dense && device->architecture == AMD_RDNA3 &&
+                    device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16 &&
+                    getenv("GGML_VK_TRY_Q6_CM1_REUSE_B") != nullptr;
+            spec_fn_t spec = [q6_dense, reuse_b](const std::vector<uint32_t>& wt, bool) {
+                auto result = wt;
+                if (q6_dense) {
+                    result.resize(13);
+                    result[12] = reuse_b;
+                }
+                return result;
+            };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
+            if (!tc.empty()) create_mm_pipelines(key, tc, name + (reuse_b ? "_reuse_b" : ""), len, data, pc_size, pc, spec, false, false, 0, false, true);
         };
 
         std::vector<vk_tile_config> tc_mmq_cm1_int = {
@@ -7619,6 +7630,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (needs_64b_indexing) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+
+    if (src0->type == GGML_TYPE_Q6_K && getenv("GGML_VK_TRACE_Q6_MATMUL") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: Q6 matmul pipeline=" << pipeline->name
+                      << " B=" << ggml_type_name(y_kernel_type)
+                      << " m=" << ne01 << " n=" << ne11 << " k=" << ne10
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
+                      << " split_k=" << split_k << " stream_k_groups=" << stream_k_groups
+                      << " coopmat_int=" << ctx->device->coopmat_int_support
+                      << " native=" << ctx->device->coopmat_int_m << "x" << ctx->device->coopmat_int_n << "x" << ctx->device->coopmat_int_k
+                      << std::endl;
+        });
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking

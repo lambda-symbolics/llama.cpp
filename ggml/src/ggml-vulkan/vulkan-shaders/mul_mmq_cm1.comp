@@ -84,6 +84,9 @@ layout (constant_id = 8) const uint TN = 16;
 layout (constant_id = 9) const uint TK = 16;
 layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
+#if defined(DATA_A_Q6_K) && !defined(MUL_MAT_ID)
+layout (constant_id = 12) const bool REUSE_B = false;
+#endif
 #define VK_ARCH_AMD_RDNA3 4u
 #define VK_ARCH_AMD_RDNA4 5u
 
@@ -307,6 +310,16 @@ void main() {
 
 #if KSCALES == 2
             [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+#if defined(DATA_A_Q6_K) && !defined(MUL_MAT_ID)
+                coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> reused_b[cms_per_col];
+                float reused_scale_b[cms_per_col];
+                if (REUSE_B) {
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        coopMatLoad(reused_b[c], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                        reused_scale_b[c] = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
+                    }
+                }
+#endif
                 [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
                     coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
                     coopMatLoad(cache_a, buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
@@ -322,9 +335,17 @@ void main() {
 
                     [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                         coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
-                        coopMatLoad(cache_b, buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
-
-                        const float scale_b_v = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
+                        float scale_b_v;
+#if defined(DATA_A_Q6_K) && !defined(MUL_MAT_ID)
+                        if (REUSE_B) {
+                            cache_b = reused_b[c];
+                            scale_b_v = reused_scale_b[c];
+                        } else
+#endif
+                        {
+                            coopMatLoad(cache_b, buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                            scale_b_v = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
+                        }
 
                         coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
                             coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
