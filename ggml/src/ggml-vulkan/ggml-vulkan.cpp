@@ -2959,8 +2959,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                               const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
+            bool pin_mmqid_subgroup = false;
+            if (key.mul_mat_id && device->architecture == AMD_RDNA3 &&
+                    (key.type_a == GGML_TYPE_IQ2_XS || key.type_a == GGML_TYPE_IQ2_S) &&
+                    getenv("GGML_VK_TRY_IQ2_MMID_BN16") != nullptr) {
+                std::vector<vk_tile_config> narrow;
+                add_narrow_n_cm1_tile(narrow, key.type_a, 16);
+                if (!narrow.empty() && ggml_vk_matmul_shmem_support(device, narrow[0].warptile, true, key.type_a)) {
+                    // Routed tiles use the compact expert map, not the dense narrow-N selector.
+                    narrow[0].narrow_n_max = 0;
+                    tc = std::move(narrow);
+                    pin_mmqid_subgroup = true;
+                }
+            }
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin);
+            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin || pin_mmqid_subgroup);
         };
         auto cm1_create_quant = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                     const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {

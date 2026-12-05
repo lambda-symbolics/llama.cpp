@@ -14425,6 +14425,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, b, 50, 200, 64));
     }
 
+    // Routed up/gate prefill: 16 rows per expert on average, with partial expert tiles.
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, 512, 2048));
+    }
+
     // One very large one to trigger a code path in CUDA requiring >1 pass over expert IDs due to shared memory limits:
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 16, false, 32, 65536, 256));
 
@@ -16347,6 +16352,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int bs : {1, 2, 3, 4, 8}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, bs, 4096, {1, 1}, {1, 1}));
         }
+    }
+
+    // Routed up/gate prefill with broadcast activations.
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, 512, 2048));
     }
 
     // qwen3-30b-a3b
