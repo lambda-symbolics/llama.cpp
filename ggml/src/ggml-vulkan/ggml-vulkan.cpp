@@ -9578,7 +9578,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    static const bool try_sparse_prefill = getenv("GGML_VK_TRY_SPARSE_PREFILL") != nullptr;
+    const int32_t sparse_bound = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    // Give each query its own group of heads so the sparse gather uses the correct mask row.
+    const bool sparse_prefill = try_sparse_prefill && ctx->device->architecture == AMD_RDNA3 &&
+                                !kv_rows && sparse_bound > 0 && (int64_t) KV >= 16LL * sparse_bound &&
+                                HSK == 256 && HSV == 256 && (qk_ratio == 8 || qk_ratio == 12);
+    if ((N <= 8 || sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
