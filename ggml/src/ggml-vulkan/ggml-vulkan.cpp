@@ -9559,7 +9559,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    static const bool try_sparse_prefill = getenv("GGML_VK_TRY_SPARSE_PREFILL") != nullptr;
+    static const bool early_sparse = getenv("GGML_VK_TRY_EARLY_QSA") != nullptr;
+    static const bool direct_q8 = getenv("GGML_VK_TRY_DIRECT_QSA") != nullptr;
+    const int32_t sparse_bound = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool qsa_q8 = try_sparse_prefill && ctx->device->architecture == AMD_RDNA3 && !kv_rows &&
+                        sparse_bound > 0 && HSK == 256 && HSV == 256 && qk_ratio == 8 &&
+                        k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && neq1 >= 64;
+    // Try gathering Q8 rows directly instead of unpacking the entire history before sparse attention.
+    const bool gather_q8 = direct_q8 && qsa_q8 && (int64_t) KV >= 16LL * sparse_bound;
+    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 && !gather_q8 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -9582,11 +9591,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    static const bool try_sparse_prefill = getenv("GGML_VK_TRY_SPARSE_PREFILL") != nullptr;
-    const int32_t sparse_bound = mask ? ggml_get_op_params_i32(dst, 4) : 0;
     // Give each query its own group of heads so the sparse gather uses the correct mask row.
     const bool sparse_prefill = try_sparse_prefill && ctx->device->architecture == AMD_RDNA3 &&
-                                !kv_rows && sparse_bound > 0 && (int64_t) KV >= 16LL * sparse_bound &&
+                                !kv_rows && sparse_bound > 0 && (int64_t) KV >= (early_sparse && qsa_q8 && use_dequant_kv ? 4LL : 16LL) * sparse_bound &&
                                 HSK == 256 && HSV == 256 && (qk_ratio == 8 || qk_ratio == 12);
     if ((N <= 8 || sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {

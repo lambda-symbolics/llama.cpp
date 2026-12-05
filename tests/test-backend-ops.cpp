@@ -12263,6 +12263,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Batched Qwen QSA with distinct sparse mask rows for each query.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 33280, 16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
+    for (int64_t kv : {8704, 33280}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 2051));
+    }
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
