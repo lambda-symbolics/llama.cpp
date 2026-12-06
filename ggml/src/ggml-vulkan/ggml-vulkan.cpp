@@ -7631,6 +7631,21 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+    const bool q6_prefill_tile = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_int_support &&
+        !use_stream_k && !qx_needs_dequant && mmp_type_a == GGML_TYPE_Q6_K && quantize_y &&
+        ne11 == 512 && ne10 == 2048 && ne12 == 1 && ne13 == 1 && (ne01 == 512 || ne01 == 12288);
+    if (q6_prefill_tile) {
+        static const char * tile = getenv("GGML_VK_TRY_Q6_PREFILL_TILE");
+        const uint32_t width = tile && strcmp(tile, "64") == 0 ? 64 : tile && strcmp(tile, "32") == 0 ? 32 : 0;
+        if (width != 0) {
+            for (const auto & config : *mmp_map) {
+                if (config.unaligned && config.unaligned->wg_denoms[0] == width && config.unaligned->wg_denoms[1] == width) {
+                    pipeline = config.unaligned;
+                    break;
+                }
+            }
+        }
+    }
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
@@ -7641,6 +7656,16 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (needs_64b_indexing) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+
+    if (q6_prefill_tile && getenv("GGML_VK_TRACE_Q6_PREFILL_TILE") != nullptr) {
+        static std::once_flag trace_once[2];
+        std::call_once(trace_once[ne01 == 12288], [&]() {
+            std::cerr << "ggml_vulkan: q6 prefill pipeline=" << pipeline->name
+                      << " B=" << ggml_type_name(mmp_type_b) << " m=" << ne01 << " n=" << ne11 << " k=" << ne10
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
+                      << " split_k=" << split_k << std::endl;
+        });
     }
 
     if (qwen_dense_f16_shape && getenv("GGML_VK_TRACE_DENSE_K") != nullptr) {

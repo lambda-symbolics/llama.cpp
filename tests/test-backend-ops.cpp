@@ -12296,6 +12296,7 @@ static const ggml_type other_types[] = {
 
 static void add_qwen_dense_matmuls(std::vector<std::unique_ptr<test_case>> & tests) {
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 12288, 512, 2048, {1, 1}, {1, 1}));
+    tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 512, 512, 2048, {1, 1}, {1, 1}));
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, 512, 4096, {1, 1}, {1, 1}));
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 8192, 512, 256, {1, 1}, {1, 1}));
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 260, 512, 8192, {1, 1}, {1, 1}));
