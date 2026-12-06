@@ -1,9 +1,9 @@
 # Direct ordered QSA rows prototype
 
-This model-free producer replaces the result of `TOP_K_MASK` followed by
-`flash_attn_sparse_compact` for Qwen QSA's all-zero keep vector. It uses the
-existing compact index layout. It is not registered in the shader generator,
-backend or model graph. The scoped BN16 trial is in a separate worktree.
+This standalone prototype produces the same index rows as `TOP_K_MASK`
+followed by `flash_attn_sparse_compact` for the all-zero keep vector in Qwen
+QSA. The shader uses the existing compact index layout. It runs from the
+standalone test rather than the engine.
 
 ## Interface and bounds
 
@@ -27,14 +27,11 @@ order, followed by `-1`. If capacity is too small, retain the first
 `n_kv_max` indices, exactly as in the existing compactor. No count header is
 added. For 512 pools and three tails, 2051 entries suffice before deduplication.
 
-A pick outside `[0, n_pick)` contributes nothing. Its score must be greater
-than negative infinity. Positive infinity is live, negative infinity and all
-NaNs are not. The bit test also handles subnormals without float controls.
-Each live pick contributes its four valid pool cells. Each tail cell is
-independent of scores. Cell indices outside `[0, KV)` contribute nothing.
-Atomic OR deduplicates repeated picks, pool overlaps and pool/tail overlaps.
-The last word cannot contain a bit beyond KV because every insertion is
-range-checked.
+A pick contributes four pool cells if the pick is in `[0, n_pick)` and the score
+is greater than negative infinity. This includes positive infinity and excludes
+NaNs. The shader checks the bits of the score so that subnormals do not depend
+on float controls. Tail cells do not depend on scores. The shader discards
+indices outside `[0, KV)` and deduplicates all retained cells with atomic OR.
 
 ## Shared memory and work
 
@@ -58,9 +55,9 @@ A padded 4096-slot bitonic alternative needs 16384 bytes for cell slots,
 or 17408 bytes with the same scan scratch. Three groups fit in a 64 KiB LDS
 budget by capacity alone. Sorting 4096 slots takes 78 compare-exchange layers
 and 159744 pair comparisons, before unique filtering and prefix compaction.
-The bitset uses more LDS but avoids those sort layers. Neither GPU time nor
-occupancy was measured. The bitset also avoids writing and reading the dense
-F16 mask over all KV positions. These work counts do not establish a speedup.
+The bitset uses more LDS and avoids the sort layers. It also avoids writing
+and reading the dense F16 mask over all KV positions. These work counts do
+not measure GPU time or occupancy.
 
 ## Local checks
 
@@ -92,10 +89,8 @@ glslc --target-env=vulkan1.3 -O \
 spirv-val --target-env vulkan1.3 build-qsa-prototype/qsa_direct_rows.spv
 ```
 
-The local CPU test, GLSL compilation and SPIR-V validation passed. The CPU
-libraries came from the existing CPU-only build with unchanged d4e7672 GGML
-sources. No model was loaded. No graph integration, Vulkan pipeline creation,
-GPU dispatch, timing, remote access or deployment was performed.
+The CPU test, GLSL compilation and SPIR-V validation passed with the CPU
+libraries from the pinned base build.
 
 ## Optional Vulkan byte check
 
