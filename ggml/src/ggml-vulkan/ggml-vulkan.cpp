@@ -9910,10 +9910,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (base_wgs < shader_core_count * 2) {
             split_k = shader_core_count * 2 / base_wgs;
         }
+        const bool qsa_decode = ctx->device->architecture == AMD_RDNA3 && neq1 == 1 && gqa_ratio == 8 &&
+                                HSK == 256 && HSV == 256 && k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0;
+        if (qsa_decode) {
+            static const char * cap = getenv("GGML_VK_TRY_QSA_DECODE_SPLIT_CAP");
+            if (cap && strcmp(cap, "16") == 0) {
+                split_k = std::min(split_k, 16u);
+            } else if (cap && strcmp(cap, "32") == 0) {
+                split_k = std::min(split_k, 32u);
+            }
+        }
         split_k = std::max(1u, std::min(split_k, total_blocks));
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
+        if (qsa_decode && getenv("GGML_VK_TRACE_QSA_DECODE_SPLITS")) {
+            static std::once_flag trace_once;
+            std::call_once(trace_once, [&]() {
+                std::cerr << "ggml_vulkan: sparse Q8 decode kv=" << KV << " bound=" << n_kv_max
+                          << " cols=" << Bc << " splits=" << split_k << " base_wgs=" << base_wgs << std::endl;
+            });
+        }
     } else if (gqa_ratio > 1) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
