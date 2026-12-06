@@ -8556,6 +8556,24 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
 }
 
+static bool ggml_vk_profile_qsa_stages() {
+    static const bool enabled = getenv("GGML_VK_PROFILE_QSA_STAGES") != nullptr;
+    return vk_perf_logger_enabled && enabled;
+}
+
+static void ggml_vk_qsa_stage_begin(ggml_backend_vk_context * ctx, const vk_context & subctx,
+                                    const char * name, uint32_t kv, uint32_t rows) {
+    const auto query = ctx->qsa_query_base + 2 * ctx->qsa_stage_samples.size();
+    GGML_ASSERT(ctx->qsa_query_base > 0 && query + 1 < (size_t)ctx->num_queries);
+    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, query);
+    ctx->qsa_stage_samples.push_back({name, kv, rows});
+}
+
+static void ggml_vk_qsa_stage_end(ggml_backend_vk_context * ctx, const vk_context & subctx) {
+    const auto query = ctx->qsa_query_base + 2 * ctx->qsa_stage_samples.size() - 1;
+    subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, query);
+}
+
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
@@ -8592,8 +8610,16 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
     };
     init_pushconst_tensor_offsets(ctx, pc, mask, top_k, score, blocks, dst);
 
+    const bool profile = ggml_vk_profile_qsa_stages() && dst->type == GGML_TYPE_F16 &&
+                         top_k->ne[0] == 512 && blocks && blocks->ne[0] == 4 && extra && extra->ne[0] == 3;
+    if (profile) {
+        ggml_vk_qsa_stage_begin(ctx, subctx, "mask", dst->ne[0], dst->ne[1]);
+    }
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+    if (profile) {
+        ggml_vk_qsa_stage_end(ctx, subctx);
+    }
 }
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -9963,6 +9989,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
+    const bool profile_sparse = ggml_vk_profile_qsa_stages() && use_sparse && qsa_q8;
     if (use_dequant_kv) {
         if (ctx->prealloc_size_x < dequant_kv_sz) {
             ctx->prealloc_size_x = dequant_kv_sz;
@@ -9970,6 +9997,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
         vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, v_scratch_offset, v_sz };
+        if (profile_sparse) {
+            ggml_vk_qsa_stage_begin(ctx, subctx, "kv-staging", KV, neq1);
+        }
         if (copy_dense_kv) {
             vk_pipeline cp_k = ggml_vk_get_cpy_pipeline(ctx, k, nullptr, k->type);
             vk_pipeline cp_v = ggml_vk_get_cpy_pipeline(ctx, v, nullptr, v->type);
@@ -10012,6 +10042,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { v_buf, v_dst, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
         }
         ggml_vk_sync_buffers(ctx, subctx);
+        if (profile_sparse) {
+            ggml_vk_qsa_stage_end(ctx, subctx);
+        }
         k_buf = k_dst;
         v_buf = v_dst;
     }
@@ -10050,10 +10083,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             (uint32_t)n_kv_max,
         };
 
+        if (profile_sparse) {
+            ggml_vk_qsa_stage_begin(ctx, subctx, "compact", KV, neq1);
+        }
         ggml_vk_dispatch_pipeline(ctx, subctx, sparse_compact_pipeline,
                                   { mask_buf, indices_buf }, sc_pc,
                                   { nem1, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+        if (profile_sparse) {
+            ggml_vk_qsa_stage_end(ctx, subctx);
+            ggml_vk_qsa_stage_begin(ctx, subctx, "attention", KV, neq1);
+        }
     }
 
     const vk_flash_attn_push_constants pc = { N, KV,
@@ -10172,6 +10212,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
+    if (profile_sparse) {
+        ggml_vk_qsa_stage_end(ctx, subctx);
+    }
     if (use_dequant_kv) {
         ctx->prealloc_x_need_sync = true;
     }
@@ -16465,14 +16508,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
-        // allocate/resize the query pool
-        if (ctx->num_queries < cgraph->n_nodes + 1) {
+        // Keep the stage queries separate from the graph timing groups.
+        ctx->qsa_query_base = cgraph->n_nodes + 1;
+        ctx->qsa_stage_samples.clear();
+        int query_count = ctx->qsa_query_base;
+        if (ggml_vk_profile_qsa_stages()) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                switch (cgraph->nodes[i]->op) {
+                    case GGML_OP_TOP_K_MASK: query_count += 2; break;
+                    case GGML_OP_FLASH_ATTN_EXT: query_count += 6; break;
+                    default: break;
+                }
+            }
+        }
+        if (ctx->num_queries < query_count) {
             if (ctx->query_pool) {
                 ctx->device->device.destroyQueryPool(ctx->query_pool);
             }
             vk::QueryPoolCreateInfo query_create_info;
             query_create_info.queryType = vk::QueryType::eTimestamp;
-            query_create_info.queryCount = cgraph->n_nodes + 100;
+            query_create_info.queryCount = query_count + 99;
             ctx->query_pool = ctx->device->device.createQueryPool(query_create_info);
             ctx->num_queries = query_create_info.queryCount;
             ctx->query_fusion_names.resize(ctx->num_queries);
@@ -16481,7 +16536,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->query_node_idx.resize(ctx->num_queries);
         }
 
-        ctx->device->device.resetQueryPool(ctx->query_pool, 0, cgraph->n_nodes+1);
+        ctx->device->device.resetQueryPool(ctx->query_pool, 0, query_count);
         std::fill(ctx->query_fusion_names.begin(), ctx->query_fusion_names.end(), nullptr);
         std::fill(ctx->query_fusion_node_count.begin(), ctx->query_fusion_node_count.end(), 0);
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
@@ -16930,6 +16985,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 }
                 prev_node_idx = cur_node_idx;
                 ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+            }
+        }
+        if (!ctx->qsa_stage_samples.empty()) {
+            std::vector<uint64_t> stages(2 * ctx->qsa_stage_samples.size());
+            VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, ctx->qsa_query_base, stages.size(),
+                    stages.size() * sizeof(uint64_t), stages.data(), sizeof(uint64_t),
+                    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get QSA stage results", ctx->device);
+            for (size_t i = 0; i < ctx->qsa_stage_samples.size(); ++i) {
+                const auto & stage = ctx->qsa_stage_samples[i];
+                const double us = (stages[2*i + 1] - stages[2*i]) * ctx->device->properties.limits.timestampPeriod / 1000.0;
+                std::fprintf(stderr, "QSA stage=%s kv=%u rows=%u us=%.3f\n", stage.name, stage.kv, stage.rows, us);
             }
         }
         ctx->perf_logger->print_timings();

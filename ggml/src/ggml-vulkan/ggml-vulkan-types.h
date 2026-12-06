@@ -1421,6 +1421,13 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+    struct qsa_stage_sample {
+        const char * name;
+        uint32_t kv;
+        uint32_t rows;
+    };
+    int32_t qsa_query_base {};
+    std::vector<qsa_stage_sample> qsa_stage_samples;
 };
 
 struct ggml_backend_vk_buffer_context {
