@@ -1,0 +1,113 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const bool SHARE = false;
+layout(constant_id = 1) const uint TILE = 32;
+const uint THREADS = 128;
+const uint KV_HEADS = 2;
+// A 256-element Q8_0 row has eight 34-byte blocks.
+const uint WORDS = 68;
+
+layout(binding = 0, std430) readonly buffer Rows { uint rows[]; };
+layout(binding = 1, std430) readonly buffer Keys { uint keys[]; };
+layout(binding = 2, std430) readonly buffer Values { uint values[]; };
+layout(binding = 3, std430) writeonly buffer Checksums { uint checksums[]; };
+layout(push_constant) uniform Params {
+    uint cells;
+    uint queries;
+    uint capacity;
+} p;
+
+shared uint ids[2 * TILE];
+shared uint second_to_first[TILE];
+shared uint shared_keys[SHARE ? TILE * WORDS : 1];
+shared uint shared_values[SHARE ? TILE * WORDS : 1];
+shared uint partials[THREADS];
+
+uint find_first_slot(uint cell) {
+    uint lo = 0, hi = TILE;
+    while (lo < hi) {
+        uint mid = lo + (hi - lo) / 2;
+        if (ids[mid] < cell) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < TILE && ids[lo] == cell ? lo : TILE;
+}
+
+uint checksum(uint key, uint value, uint slot, uint word) {
+    return (key + 0x9e3779b9u * value) * (1u + 2u * (slot * WORDS + word));
+}
+
+void write_checksum(uint sum, uint query) {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sub_sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        partials[gl_SubgroupID] = sub_sum;
+    }
+    barrier();
+    if (tid == 0 && query < p.queries) {
+        uint result = 0;
+        for (uint s = 0; s < gl_NumSubgroups; ++s) {
+            result += partials[s];
+        }
+        checksums[(query * KV_HEADS + gl_WorkGroupID.z) * gl_NumWorkGroups.x + gl_WorkGroupID.x] = result;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint q = gl_WorkGroupID.y * (SHARE ? 2 : 1);
+    const uint head = gl_WorkGroupID.z;
+    const uint start = gl_WorkGroupID.x * TILE;
+    for (uint i = tid; i < (SHARE ? 2 : 1) * TILE; i += THREADS) {
+        uint slot = start + i % TILE;
+        uint query = q + i / TILE;
+        ids[i] = query < p.queries && slot < p.capacity ? rows[query * p.capacity + slot] : ~0u;
+    }
+    barrier();
+    if (SHARE) {
+        for (uint i = tid; i < TILE; i += THREADS) {
+            const uint b = ids[TILE + i];
+            second_to_first[i] = b < p.cells ? find_first_slot(b) : TILE;
+        }
+    }
+
+    uint first = 0;
+    for (uint i = tid; i < TILE * WORDS; i += THREADS) {
+        const uint col = i / WORDS;
+        const uint word = i % WORDS;
+        const uint a = ids[col];
+        if (a < p.cells) {
+            const uint addr = (a * KV_HEADS + head) * WORDS + word;
+            const uint k = keys[addr], v = values[addr];
+            first += checksum(k, v, start + col, word);
+            if (SHARE) {
+                shared_keys[i] = k;
+                shared_values[i] = v;
+            }
+        }
+    }
+    write_checksum(first, q);
+    if (SHARE) {
+        barrier();
+        uint second = 0;
+        for (uint i = tid; i < TILE * WORDS; i += THREADS) {
+            const uint col = i / WORDS;
+            const uint word = i % WORDS;
+            const uint b = ids[TILE + col];
+            if (b < p.cells) {
+                const uint addr = (b * KV_HEADS + head) * WORDS + word;
+                const uint reuse = second_to_first[col];
+                const uint k = reuse < TILE ? shared_keys[reuse * WORDS + word] : keys[addr];
+                const uint v = reuse < TILE ? shared_values[reuse * WORDS + word] : values[addr];
+                second += checksum(k, v, start + col, word);
+            }
+        }
+        write_checksum(second, q + 1);
+    }
+}
