@@ -7562,7 +7562,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+    const bool compare_dense = ctx->device->architecture == AMD_RDNA3 &&
+                               (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    static const bool force_dense_f16 = getenv("GGML_VK_TRY_DENSE_K_F16") != nullptr;
+    const bool can_quantize_y = !(compare_dense && force_dense_f16) &&
+                                (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
@@ -7619,6 +7623,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (needs_64b_indexing) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+
+    if (compare_dense && getenv("GGML_VK_TRACE_DENSE_K") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: dense K pipeline=" << pipeline->name
+                      << " A=" << ggml_type_name(mmp_type_a) << " B=" << ggml_type_name(mmp_type_b)
+                      << " m=" << ne01 << " n=" << ne11 << " k=" << ne10
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
+                      << " split_k=" << split_k << " stream_k_groups=" << stream_k_groups
+                      << " coopmat_int=" << ctx->device->coopmat_int_support
+                      << " native=" << ctx->device->coopmat_int_m << "x" << ctx->device->coopmat_int_n << "x" << ctx->device->coopmat_int_k
+                      << std::endl;
+        });
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
