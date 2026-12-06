@@ -1120,9 +1120,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "TOP_K_ROWS",
+    "FLASH_ATTN_QUERY_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1240,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "top_k_rows(x)",
+    "flash_attn_query_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3368,6 +3370,7 @@ enum ggml_prec ggml_prec_get_acc(
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
+        case GGML_OP_FLASH_ATTN_QUERY_ROWS:
         case GGML_OP_FLASH_ATTN_EXT:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
         default:
@@ -5607,6 +5610,26 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
 }
 
 
+struct ggml_tensor * ggml_flash_attn_query_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * rows,
+        float                 scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->ne[1] == v->ne[1] && k->ne[1] > 0);
+    GGML_ASSERT(k->ne[2] == v->ne[2] && k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0);
+    GGML_ASSERT(rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows));
+    GGML_ASSERT(rows->ne[0] > 0 && rows->ne[0] <= INT32_MAX);
+    GGML_ASSERT(rows->ne[1] == q->ne[1] && rows->ne[2] == 1 && rows->ne[3] == q->ne[3]);
+
+    struct ggml_tensor * result = ggml_flash_attn_ext_impl(ctx, q, k, v, NULL, NULL, scale, 0.0f, 0.0f);
+    result->op = GGML_OP_FLASH_ATTN_QUERY_ROWS;
+    result->src[5] = rows;
+    ggml_set_op_params_i32(result, 3, GGML_PREC_F32);
+    return result;
+}
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
