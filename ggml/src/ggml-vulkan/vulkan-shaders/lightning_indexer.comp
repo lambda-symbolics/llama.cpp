@@ -64,8 +64,12 @@ layout(push_constant) uniform PushConstants {
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
 shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
+#ifdef POOL_CELLS
+shared f16vec4 q_heads[4][HEAD_SIZE / 4];
+#else
 shared f16vec4 q_tile[BT][HEAD_SIZE / 4];
 shared float   w_tile[BT];
+#endif
 #ifdef POOL_CELLS
 shared uint pool_rows[BK];
 #endif
@@ -118,6 +122,33 @@ void main() {
         k_tile[r][c4] = f16vec4(v);
     }
 
+#ifdef POOL_CELLS
+    // Load each key vector from shared memory once for the four query heads.
+    [[unroll]] for (uint i = tid; i < 4 * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint h = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+        const uint q_base = h * q_nb1 + c4 * 4;
+        q_heads[h][c4] = f16vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+    }
+    barrier();
+
+    const uint ik = ik0 + tid;
+    if (ik >= n_kv) {
+        return;
+    }
+    vec4 qk = vec4(0.0);
+    [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
+        const f16vec4 kv = k_tile[tid][c4];
+        [[unroll]] for (uint h = 0; h < 4; ++h) {
+            qk[h] += float(dot(kv, q_heads[h][c4]));
+        }
+    }
+    float score = 0.0;
+    [[unroll]] for (uint h = 0; h < 4; ++h) {
+        score += max(qk[h], 0.0) * weights[h];
+    }
+    dst[ik] = score + float(mask[ik]);
+#else
     const uint kl = tid % BK;
     const uint tl = tid / BK;
 
@@ -180,4 +211,5 @@ void main() {
             dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
         }
     }
+#endif
 }
