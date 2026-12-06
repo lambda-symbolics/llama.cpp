@@ -431,6 +431,12 @@ void main() {
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#if defined(MUL_MAT_ID) && (defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S))
+                    // The first fragment is active if this subgroup entered the loop.
+                    if (cm_col != 0 && warp_c * WN + cm_col * TN >= _ne1) {
+                        break;
+                    }
+#endif
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
