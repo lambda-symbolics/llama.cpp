@@ -220,6 +220,9 @@ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 #ifdef COOPMAT
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
+#if defined(COOPMAT) && defined(MUL_MAT_ID) && (defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S))
+layout(constant_id = 14) const bool RDNA3_DIRECT_STORE = false;
+#endif
 
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mm_funcs.glsl"
@@ -519,6 +522,27 @@ void main() {
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
+#if defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+    if (RDNA3_DIRECT_STORE) {
+        // Each group of 16 lanes holds one row out of every WARP / TN rows.
+        const uint lane = gl_SubgroupInvocationID;
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            const uint row_i = dc + cm_col * TN + lane % TN;
+            if (row_i >= _ne1) continue;
+            const u16vec2 row_idx = row_ids[row_i - ic * BN];
+            const uint base = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr;
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                [[unroll]] for (uint e = 0; e < sums[0].length(); e++) {
+                    const uint r = cm_row * TM + (WARP / TN) * e + lane / TN;
+                    if (dr + r < p.M) {
+                        data_d[base + r] = D_TYPE(sums[cm_col * cms_per_row + cm_row][e]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
             coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);

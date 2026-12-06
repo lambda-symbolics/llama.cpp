@@ -2960,7 +2960,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                               const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin);
+            const char * direct_store = getenv("GGML_VK_TRY_IQ2_DIRECT_STORE");
+            const bool use_direct_store = direct_store && strcmp(direct_store, "1") == 0 && key.mul_mat_id &&
+                device->architecture == AMD_RDNA3 && device->subgroup_size_control &&
+                (key.type_a == GGML_TYPE_IQ2_XS || key.type_a == GGML_TYPE_IQ2_S) &&
+                device->coopmat_m == 16 && device->coopmat_n == 16 &&
+                std::all_of(tc.begin(), tc.end(), [&](const vk_tile_config & tile) {
+                    const uint32_t wave = tile.warptile[WARP_SIZE_IDX];
+                    return (wave == 32 || wave == 64) &&
+                        wave >= device->subgroup_min_size && wave <= device->subgroup_max_size;
+                });
+            const spec_fn_t spec = [&](const std::vector<uint32_t>& wt, bool a) {
+                auto values = cm1_spec(wt, a);
+                if (use_direct_store) {
+                    values.resize(15, 0);
+                    values[12] = 4;
+                    values[14] = 1;
+                }
+                return values;
+            };
+            const std::string label = use_direct_store ? name + "_direct_store" : name;
+            if (!tc.empty()) create_mm_pipelines(key, tc, label, len, data, pc_size, pc, spec, false, true, 0, true, cm1_pin || use_direct_store);
 
             if (key.mul_mat_id && device->architecture == AMD_RDNA3 &&
                     (key.type_a == GGML_TYPE_IQ2_XS || key.type_a == GGML_TYPE_IQ2_S) &&
