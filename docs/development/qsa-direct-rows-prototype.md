@@ -39,9 +39,12 @@ At KV 176128, the bitset has 5504 U32 words, or 22016 bytes (21.5 KiB).
 The 256-entry scan adds 1024 bytes. The declared shared allocation is therefore
 23040 bytes (22.5 KiB), not just the bitset size. At a 64 KiB LDS budget per
 allocation domain, at most two such workgroups fit, before register and wave
-limits. A group has eight wave32 waves. This is an LDS capacity bound, not a
-measured RDNA3 occupancy result. Driver allocation granularity, register use
-and scheduling can lower occupancy.
+limits. A 256-thread group has eight waves with wave32 or four with wave64.
+The direct-row shader does not pin a subgroup size. The deployed RADV NAVI32
+log reports warp size 64. The legacy compactor uses that device property and
+pins 64-thread subgroups, with 16 subgroups in its 1024-thread group. These are
+LDS capacity bounds, not measured direct-row occupancy. Driver allocation
+granularity, register use and scheduling can lower occupancy.
 
 Per row, the full-length path clears 5504 words, reads 5504 for popcounts,
 and reads at most 5504 again to emit ordered set bits. It performs at most
@@ -64,7 +67,7 @@ not measure GPU time or occupancy.
 The standalone test compares a CPU mirror of the shader's bitset, word
 partition, scan and emission with the actual CPU `TOP_K_MASK` operation and
 a finite-mask ordered scan equivalent to `flash_attn_sparse_compact`. The
-GLSL shader and the existing Vulkan compactor were not executed.
+CPU test does not execute GLSL or the existing Vulkan compactor.
 
 The fixed test covers KV 176128 and 176127, six rows each, and capacities 0,
 17 and 2051. Rows cover empty output, tail-only output, duplicate picks,
@@ -123,5 +126,71 @@ The fixture prints the selected device name before each dispatch. It uses
 six rows, two KV lengths and three capacities, for six dispatches in total.
 It is a correctness test, with no timestamp measurements or old-shader
 performance comparison. The Vulkan executable compiled locally with warnings
-as errors. Only the CPU executable was run locally. No Vulkan instance was
-created locally and the Vulkan output-byte check has not yet run.
+as errors. The host check report confirms all six Vulkan dispatches passed
+on the Artix RX 7800 XT. Locally, only the CPU executable was run.
+
+## Bounded shader timing comparison
+
+`tests/test-qsa-direct-rows-timing.cpp` compares direct rows with the original
+F16 `top_k_mask.comp` plus subgroup `flash_attn_sparse_compact.comp`. It uses
+512 fabricated rows at KV 32768, 131072 and 176128, with 512 distinct live
+pools per row, positive finite scores, an all-zero F16 keep vector, four-cell
+pools and three tail cells. These timing inputs are separate from the crafted
+correctness fixture. Both GPU outputs are checked against independently sorted
+CPU cell lists, including 64 output guard bytes, before and after timing.
+
+The fixture matches d4e7672's contiguous buffer shapes and element strides.
+The TOP_K_MASK group size is capped at 256. The compact group size is capped
+at 1024 and rounded to the device subgroup size. The compact pipeline requires
+full subgroups and pins that size, with constants `(group size, subgroup
+count)`. For the reported RADV NAVI32 device this is `(1024, 16)` at subgroup
+size 64. The executable prints the actual queried values and device name.
+The dense F16 mask needs a storage-buffer range of 180355072 bytes at the
+largest KV. The fixture checks that limit before allocation.
+
+Buffers, pipelines, descriptors, command buffers, fence and query pool are
+allocated before warmup and reused. The dense mask uses unmapped device-local
+memory, preferring a non-host-visible type so it does not fill the host-visible
+VRAM aperture. Other buffers prefer coherent host-visible device-local memory,
+with a coherent host-visible fallback. Memory placement is printed for every
+buffer. Results using non-device-local storage need separate interpretation.
+
+Each path gets four warmup runs and 21 measured runs. Submit both paths to
+the same compute queue in alternating order and wait on the reused fence
+after each path. Timestamp queries cover GPU work, not host submission,
+allocation, CPU setup or readback. The baseline includes the compute/transfer
+read-write barrier from `ggml_vk_sync_buffers` between mask and compact.
+Both paths include that barrier before the final timestamp. The intermediate
+baseline timestamp partitions mask-plus-barrier and compact-plus-barrier.
+The output reports medians for mask, compact, their combined pair and direct
+rows, plus the ratio of pair median to direct median. Timestamp conversion
+uses the queue's valid bit count and the device timestamp period.
+
+Build the timing executable and original shaders as follows:
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iggml/include \
+  tests/test-qsa-direct-rows-timing.cpp -L"$CPU_LIB_DIR" \
+  -Wl,-rpath,"$CPU_LIB_DIR" -lggml-base -lvulkan \
+  -o build-qsa-prototype/test-qsa-direct-rows-timing
+glslc --target-env=vulkan1.3 -O -DMASK_TYPE=uint16_t \
+  ggml/src/ggml-vulkan/vulkan-shaders/top_k_mask.comp \
+  -o build-qsa-prototype/top_k_mask_f16.spv
+glslc --target-env=vulkan1.3 -O -DUSE_SUBGROUPS=1 \
+  ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_sparse_compact.comp \
+  -o build-qsa-prototype/compact_subgroup.spv
+```
+
+Run under the host GPU lock after the crafted correctness check:
+
+```sh
+build-qsa-prototype/test-qsa-direct-rows-timing \
+  build-qsa-prototype/qsa_direct_rows.spv \
+  build-qsa-prototype/top_k_mask_f16.spv \
+  build-qsa-prototype/compact_subgroup.spv 0
+```
+
+The timing executable compiled locally with warnings as errors. All three
+shader variants passed local SPIR-V validation. The timing executable was
+not run locally. Repeated fixed inputs and warm caches do not model a whole
+prefill or establish a deployment speedup. Model integration is out of scope.
