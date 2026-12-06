@@ -1348,6 +1348,8 @@ struct test_case {
         return 0;
     }
 
+    virtual bool perf_repeat_output() const { return true; }
+
     virtual bool run_whole_graph() { return false; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
@@ -1737,7 +1739,9 @@ struct test_case {
         // determine number of runs
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
+        if (!perf_repeat_output()) {
+            n_runs = 1;
+        } else if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
@@ -7052,15 +7056,17 @@ struct test_mul_mat_id_qwen_pair : public test_mul_mat_id {
         return test_mul_mat_id::op_flops(t) * (packed ? 1 : 2);
     }
 
+    bool perf_repeat_output() const override { return false; }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * up = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * gate = test_mul_mat_id::build_graph(ctx);
         if (packed) {
-            return ggml_swiglu(ctx, up);
+            return ggml_swiglu(ctx, gate);
         }
-        ggml_tensor * gate_weights = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
-        ggml_set_name(gate_weights, "gate_weights");
-        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_weights, up->src[1], up->src[2]);
-        return ggml_swiglu_split(ctx, up, gate);
+        ggml_tensor * up_weights = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(up_weights, "up_weights");
+        ggml_tensor * up = ggml_mul_mat_id(ctx, up_weights, gate->src[1], gate->src[2]);
+        return ggml_swiglu_split(ctx, gate, up);
     }
 };
 
