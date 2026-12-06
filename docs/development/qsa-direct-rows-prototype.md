@@ -96,3 +96,37 @@ The local CPU test, GLSL compilation and SPIR-V validation passed. The CPU
 libraries came from the existing CPU-only build with unchanged d4e7672 GGML
 sources. No model was loaded. No graph integration, Vulkan pipeline creation,
 GPU dispatch, timing, remote access or deployment was performed.
+
+## Optional Vulkan byte check
+
+Compile a separate executable with `QSA_DIRECT_ROWS_VULKAN` to dispatch the
+actual direct-row SPIR-V and compare every output byte with the same CPU
+oracle. The test also checks 64 guard bytes after the output, including at
+zero capacity. It creates a Vulkan 1.3 instance, selects a physical device by
+index, checks the workgroup and shared-memory limits, and uses five storage
+buffers. Prefer host-visible coherent device-local memory, then fall back to
+host-visible coherent memory. Host/compute barriers and a fence cover writes
+and readback. Each dispatch has a 60-second fence timeout.
+
+With Vulkan headers on the compiler search path:
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -DQSA_DIRECT_ROWS_VULKAN \
+  -Iggml/include tests/test-qsa-direct-rows.cpp -L"$CPU_LIB_DIR" \
+  -Wl,-rpath,"$CPU_LIB_DIR" -lggml-cpu -lggml-base -lvulkan \
+  -o build-qsa-prototype/test-qsa-direct-rows-vulkan
+```
+
+Run under the host GPU lock, with the intended device index (default 0):
+
+```sh
+build-qsa-prototype/test-qsa-direct-rows-vulkan \
+  build-qsa-prototype/qsa_direct_rows.spv 0
+```
+
+The fixture prints the selected device name before each dispatch. It uses
+six rows, two KV lengths and three capacities, for six dispatches in total.
+It is a correctness test, with no timestamp measurements or old-shader
+performance comparison. The Vulkan executable compiled locally with warnings
+as errors. Only the CPU executable was run locally. No Vulkan instance was
+created locally and the Vulkan output-byte check has not yet run.

@@ -1,4 +1,4 @@
-// Standalone CPU oracle for qsa_direct_rows.comp. No Vulkan execution.
+// Standalone oracle for qsa_direct_rows.comp, with optional Vulkan byte checks.
 #include "ggml.h"
 #include "ggml-cpu.h"
 
@@ -13,10 +13,18 @@
 #include <random>
 #include <vector>
 
+#ifdef QSA_DIRECT_ROWS_VULKAN
+#include "qsa-direct-rows-vulkan.h"
+#endif
+
 namespace {
 constexpr uint32_t block_size = 256;
 constexpr uint32_t n_top = 512;
 constexpr uint32_t n_rows = 6;
+#ifdef QSA_DIRECT_ROWS_VULKAN
+const char * shader_path = nullptr;
+uint32_t device_index = 0;
+#endif
 
 float from_bits(uint32_t bits) {
     float value;
@@ -162,6 +170,18 @@ void check(uint32_t kv) {
             }
         }
         assert(actual == expected);
+#ifdef QSA_DIRECT_ROWS_VULKAN
+        const auto gpu = qsa_vk::rows(shader_path, device_index, kv, n_pick, n_top, n_rows, cap, top, score, pools, tails);
+        if (!expected.empty() && std::memcmp(gpu.data(), expected.data(), expected.size() * sizeof(int32_t)) != 0) {
+            for (size_t i = 0; i < expected.size(); ++i) {
+                if (gpu[i] != expected[i]) {
+                    std::fprintf(stderr, "KV=%u cap=%u row=%zu slot=%zu: GPU=%d CPU=%d\n", kv, cap, i / cap, i % cap, gpu[i], expected[i]);
+                    break;
+                }
+            }
+            GGML_ASSERT(false);
+        }
+#endif
         if (cap == 2051) {
             assert(actual[0] == -1);
             assert(actual[cap] == 0 && actual[cap + 1] == 31 && actual[cap + 2] == int32_t(kv - 1) && actual[cap + 3] == -1);
@@ -174,8 +194,28 @@ void check(uint32_t kv) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+#ifdef QSA_DIRECT_ROWS_VULKAN
+    if (argc != 2 && argc != 3) {
+        std::fprintf(stderr, "usage: %s direct_rows.spv [device_index]\n", argv[0]);
+        return 2;
+    }
+    shader_path = argv[1];
+    if (argc == 3) {
+        char * end = nullptr;
+        const unsigned long index = std::strtoul(argv[2], &end, 10);
+        GGML_ASSERT(end != argv[2] && *end == '\0' && index <= UINT32_MAX);
+        device_index = uint32_t(index);
+    }
+#else
+    GGML_UNUSED(argc);
+    GGML_UNUSED(argv);
+#endif
     check(176128);
     check(176127);
+#ifdef QSA_DIRECT_ROWS_VULKAN
+    std::puts("CPU mirror and actual Vulkan output bytes matched the CPU oracle; output guards passed");
+#else
     std::puts("CPU oracle passed; the GLSL shader was not executed");
+#endif
 }
