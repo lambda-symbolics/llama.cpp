@@ -1159,6 +1159,7 @@ void process_shaders() {
     std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
     string_to_spv("lightning_indexer_bt32_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "32"}}));
+    string_to_spv("lightning_indexer_bt1_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "1"}, {"WG_SIZE", "64"}}));
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 

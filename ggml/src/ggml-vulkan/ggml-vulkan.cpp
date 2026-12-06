@@ -4390,6 +4390,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt32_f32[k_type], prefill_name.c_str(), lightning_indexer_bt32_f32_len, lightning_indexer_bt32_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
         }
     }
+    if (device->architecture == AMD_RDNA3) {
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_f32, "lightning_indexer_bt1_f32", lightning_indexer_bt1_f32_len, lightning_indexer_bt1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1, true);
+    }
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -10619,6 +10622,12 @@ static bool ggml_vk_lightning_indexer_use_bt32(ggml_backend_vk_context * ctx, co
            ggml_vk_lightning_indexer_k_type_supported(k->type);
 }
 
+static bool ggml_vk_lightning_indexer_use_bt1(ggml_backend_vk_context * ctx, const ggml_tensor * q, const ggml_tensor * k) {
+    static const char * try_bt1 = getenv("GGML_VK_TRY_INDEXER_BT1");
+    return try_bt1 != nullptr && strcmp(try_bt1, "1") == 0 && ctx->device->architecture == AMD_RDNA3 &&
+           q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] == 1 && k->type == GGML_TYPE_F32;
+}
+
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
@@ -11070,6 +11079,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
             if (ggml_vk_lightning_indexer_use_bt32(ctx, src0, src1)) {
                 return ctx->device->pipeline_lightning_indexer_bt32_f32[src1->type];
+            }
+            if (ggml_vk_lightning_indexer_use_bt1(ctx, src0, src1)) {
+                return ctx->device->pipeline_lightning_indexer_bt1_f32;
             }
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
@@ -12245,7 +12257,15 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_masks   = m->ne[3];
 
     // Match the token tile of the selected shader.
-    const uint32_t bt = ggml_vk_lightning_indexer_use_bt32(ctx, q, k) ? 32 : 8;
+    const bool use_bt1 = ggml_vk_lightning_indexer_use_bt1(ctx, q, k);
+    const uint32_t bt = use_bt1 ? 1 : (ggml_vk_lightning_indexer_use_bt32(ctx, q, k) ? 32 : 8);
+    if (n_tokens == 1 && n_heads == 4 && n_kv >= 32768 && getenv("GGML_VK_TRACE_INDEXER_BT1") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: decode indexer pipeline=" << pipeline->name
+                      << " K=" << ggml_type_name(k->type) << " keys=" << n_kv << " BT=" << bt << std::endl;
+        });
+    }
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 

@@ -18,7 +18,9 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 // one workgroup scores a tile of BK keys against BT tokens: the keys are staged once,
 // the queries one head at a time, and each invocation owns one key for TPI tokens
 #define HEAD_SIZE 128
+#ifndef WG_SIZE
 #define WG_SIZE   256
+#endif
 #define BK        64
 #ifndef BT
 #define BT        8
