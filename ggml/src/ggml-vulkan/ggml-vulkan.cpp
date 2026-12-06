@@ -3074,7 +3074,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   matmul_q3_k_q8_1_cm1_len,   matmul_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   matmul_q4_k_q8_1_cm1_len,   matmul_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            auto q6_tiles = tc_mmq_cm1_int_k;
+            const char * q6_tile = getenv("GGML_VK_TRY_Q6_PREFILL_TILE");
+            if (rdna3 && q6_tile && (strcmp(q6_tile, "128x64") == 0 || strcmp(q6_tile, "128x128") == 0)) {
+                const uint32_t bn = strcmp(q6_tile, "128x64") == 0 ? 64 : 128;
+                auto & large = q6_tiles.back();
+                large.warptile[0] = 128 * (bn / 32);
+                large.warptile[1] = 128;
+                large.warptile[2] = bn;
+                large.wg_denoms = {128, bn, 1};
+                // Dense Q6_K stages four 32-element K blocks plus 16 bytes of padding per row.
+                const uint32_t shared_bytes = (128 + bn) * 144 + 128 * 32 + bn * 16;
+                if (large.warptile[0] > device->properties.limits.maxComputeWorkGroupInvocations ||
+                        large.warptile[0] > device->properties.limits.maxComputeWorkGroupSize[0] ||
+                        shared_bytes > device->properties.limits.maxComputeSharedMemorySize) {
+                    large = tc_mmq_cm1_int_k.back();
+                }
+            }
+            cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, q6_tiles, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
         }
         if (device->coopmat_acc_f16_support) {
