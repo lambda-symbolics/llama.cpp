@@ -37,6 +37,9 @@ layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+#ifdef POOL_CELLS
+layout(binding = 5) readonly buffer PoolCells { uint cells[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -54,12 +57,18 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+#ifdef POOL_CELLS
+    uint pool_offset;
+#endif
 };
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
 shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
 shared f16vec4 q_tile[BT][HEAD_SIZE / 4];
 shared float   w_tile[BT];
+#ifdef POOL_CELLS
+shared uint pool_rows[BK];
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -75,6 +84,12 @@ void main() {
     const uint k_block_elems = fa_block_elems(FaTypeK);
     const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
 
+#ifdef POOL_CELLS
+    if (ik0 + tid < n_kv) {
+        pool_rows[tid] = cells[ik0 + tid];
+    }
+    barrier();
+#endif
     // stage the key tile four elements at a time, rows past n_kv are zero
     [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
         const uint r = i / (HEAD_SIZE / 4);
@@ -82,7 +97,11 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
+#ifdef POOL_CELLS
+            const uint k_offset = pool_offset + pool_rows[r] * k_nb2;
+#else
             const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+#endif
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
