@@ -8018,6 +8018,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     GGML_ASSERT(!qy_needs_dequant || to_fp16_vk_1 != nullptr);  // NOLINT
     GGML_ASSERT(dmmv != nullptr);
 
+    if (src0->type == GGML_TYPE_Q6_K && ne11 == 1 &&
+        ((ne01 == 12288 && ne10 == 2048) || (ne01 == 2048 && ne10 == 4096) || (ne01 == 12287 && ne10 == 2048)) &&
+        getenv("GGML_VK_TRACE_Q6_VEC") != nullptr) {
+        std::cerr << "ggml_vulkan: q6 vector pipeline=" << dmmv->name
+                  << " m=" << ne01 << " k=" << ne10 << " quantize_y=" << quantize_y << std::endl;
+    }
+
     const uint64_t x_ne = ggml_nelements(src0);
     const uint64_t y_ne = ggml_nelements(src1);
 

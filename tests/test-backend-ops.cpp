@@ -12299,6 +12299,9 @@ static void add_qwen_dense_matmuls(std::vector<std::unique_ptr<test_case>> & tes
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, 512, 4096, {1, 1}, {1, 1}));
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 8192, 512, 256, {1, 1}, {1, 1}));
     tests.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 260, 512, 8192, {1, 1}, {1, 1}));
+    tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 12288, 1, 2048, {1, 1}, {1, 1}));
+    tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));
+    tests.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 12287, 1, 2048, {1, 1}, {1, 1}));
 }
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
