@@ -13592,9 +13592,14 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    static const bool try_pool_topk_radix = getenv("GGML_VK_TRY_POOL_TOPK_RADIX") != nullptr;
+    const bool pool_topk_radix = try_pool_topk_radix && ctx->device->architecture == AMD_RDNA3 &&
+        ctx->device->pipeline_topk_radix_f32 && src0->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && nrows == 896 && k == 512 && ncols > 1024 &&
+        strncmp(dst->name, "indexer_top_k-", 14) == 0;
+    // Use the tournament path where it fits, unless the pooled radix trial is enabled.
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    if (pool_topk_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
