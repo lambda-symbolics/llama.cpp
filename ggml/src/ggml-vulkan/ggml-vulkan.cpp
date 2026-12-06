@@ -8682,7 +8682,7 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context & subct
         offset(top_k), offset(score), offset(blocks), offset(extra), offset(dst),
     };
     const auto buf = [&](const ggml_tensor * t) { return ggml_vk_tensor_subbuffer(ctx, t, true); };
-    const vk_pipeline & pipeline = ctx->device->pipeline_top_k_rows;
+    vk_pipeline & pipeline = ctx->device->pipeline_top_k_rows;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {buf(top_k), buf(score), buf(blocks), buf(extra), buf(dst)}, pc,
                              {uint32_t(dst->ne[1]), uint32_t(dst->ne[2]), uint32_t(dst->ne[3])});
