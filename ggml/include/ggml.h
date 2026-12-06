@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_TOP_K_ROWS,
+
         GGML_OP_COUNT,
     };
 
@@ -2596,6 +2598,18 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Return the ascending unique cells of the live four-cell picks and the three tail cells of each row.
+    // Inputs are contiguous. Picks and cells outside the score and cache ranges are skipped respectively.
+    // A pick is live if the score is above -infinity. Pad each result row to capacity with -1.
+    GGML_API struct ggml_tensor * ggml_top_k_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_kv,
+            int32_t               capacity);
 
     // custom operators
 

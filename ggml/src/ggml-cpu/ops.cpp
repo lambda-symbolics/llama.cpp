@@ -11866,6 +11866,47 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+void ggml_compute_forward_top_k_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+    const auto * cells = (const int32_t *) blocks->data;
+    const int32_t n_kv = ggml_get_op_params_i32(dst, 0);
+
+    for (int64_t ir = params->ith; ir < ggml_nrows(dst); ir += params->nth) {
+        const auto * picks = (const int32_t *) top_k->data + ir*top_k->ne[0];
+        const auto * values = (const float *) score->data + ir*score->ne[0];
+        const auto * tail = (const int32_t *) extra->data + ir*extra->ne[0];
+        int32_t selected[4*512 + 3];
+        int32_t * end = selected;
+
+        auto keep = [&](int32_t cell) {
+            if (cell >= 0 && cell < n_kv) {
+                *end++ = cell;
+            }
+        };
+        for (int64_t j = 0; j < top_k->ne[0]; ++j) {
+            const int64_t pick = picks[j];
+            if (pick >= 0 && pick < score->ne[0] && values[pick] > -INFINITY) {
+                for (int64_t c = 0; c < blocks->ne[0]; ++c) {
+                    keep(cells[pick*blocks->ne[0] + c]);
+                }
+            }
+        }
+        for (int64_t j = 0; j < extra->ne[0]; ++j) {
+            keep(tail[j]);
+        }
+        std::sort(selected, end);
+        end = std::unique(selected, end);
+        auto * row = (int32_t *) dst->data + ir*dst->ne[0];
+        const int64_t count = std::min<int64_t>(end - selected, dst->ne[0]);
+        std::copy_n(selected, count, row);
+        std::fill(row + count, row + dst->ne[0], -1);
+    }
+}
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

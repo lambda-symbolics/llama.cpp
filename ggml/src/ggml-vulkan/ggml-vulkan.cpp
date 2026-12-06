@@ -4328,6 +4328,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+    if (top_k_mask_wg == 256 && device->properties.limits.maxComputeSharedMemorySize >= 23040) {
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows, "qsa_direct_rows", qsa_direct_rows_len, qsa_direct_rows_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {}, 1);
+    }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -8633,6 +8636,23 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k = dst->src[0];
+    const ggml_tensor * score = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra = dst->src[3];
+    const auto offset = [&](const ggml_tensor * t) { return uint32_t(get_misalign_bytes(ctx, t) / sizeof(uint32_t)); };
+    const vk_op_top_k_rows_push_constants pc = {
+        uint32_t(top_k->ne[0]), uint32_t(score->ne[0]), uint32_t(dst->ne[0]),
+        uint32_t(dst->ne[1]), uint32_t(dst->ne[2]), uint32_t(ggml_get_op_params_i32(dst, 0)),
+        offset(top_k), offset(score), offset(blocks), offset(extra), offset(dst),
+    };
+    const auto buf = [&](const ggml_tensor * t) { return ggml_vk_tensor_subbuffer(ctx, t, true); };
+    const vk_pipeline & pipeline = ctx->device->pipeline_top_k_rows;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {buf(top_k), buf(score), buf(blocks), buf(extra), buf(dst)}, pc,
+                             {uint32_t(dst->ne[1]), uint32_t(dst->ne[2]), uint32_t(dst->ne[3])});
+}
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -15001,6 +15021,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_TOP_K_ROWS:
+        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        break;
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
 
@@ -18437,6 +18460,24 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_TOP_K_ROWS:
+            {
+                const auto & limits = device->properties.limits;
+                if (limits.maxComputeWorkGroupInvocations < 256 || limits.maxComputeWorkGroupSize[0] < 256 ||
+                    limits.maxComputeSharedMemorySize < 23040) {
+                    return false;
+                }
+                const auto & max_wg = limits.maxComputeWorkGroupCount;
+                if (op->ne[1] > max_wg[0] || op->ne[2] > max_wg[1] || op->ne[3] > max_wg[2]) {
+                    return false;
+                }
+                const auto fits = [&](const ggml_tensor * t) {
+                    const size_t max_offset = limits.minStorageBufferOffsetAlignment - 1;
+                    return ggml_is_contiguous(t) && ggml_nbytes(t) + max_offset <= limits.maxStorageBufferRange &&
+                        ggml_nelements(t) <= UINT32_MAX - max_offset / sizeof(uint32_t);
+                };
+                return fits(op) && fits(op->src[0]) && fits(op->src[1]) && fits(op->src[2]) && fits(op->src[3]);
             }
         case GGML_OP_GATED_DELTA_NET:
             {
