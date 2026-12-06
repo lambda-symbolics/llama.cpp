@@ -4392,6 +4392,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     if (device->architecture == AMD_RDNA3) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_f32, "lightning_indexer_bt1_f32", lightning_indexer_bt1_f32_len, lightning_indexer_bt1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_pooled_q8_0, "lightning_indexer_bt1_pooled_q8_0", lightning_indexer_bt1_pooled_q8_0_len, lightning_indexer_bt1_pooled_q8_0_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants) + sizeof(uint32_t), {1, 1, 1}, {(uint32_t)GGML_TYPE_Q8_0, fa_block_bytes(GGML_TYPE_Q8_0)}, 1, true);
     }
 
     {
@@ -12239,6 +12240,76 @@ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, { (uint32_t)(n_seqs * n_heads), 1, 1 });
 }
 
+static bool ggml_vk_indexer_pool_cells_enabled(const ggml_backend_vk_context * ctx) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED(ctx);
+    return false;
+#else
+    static const char * flag = getenv("GGML_VK_TRY_INDEXER_POOL_CELLS");
+    return flag && strcmp(flag, "1") == 0 && !ctx->device->disable_fusion &&
+        !ctx->device->disable_graph_optimize && ctx->device->pipeline_lightning_indexer_bt1_pooled_q8_0;
+#endif
+}
+
+static bool ggml_vk_can_fuse_indexer_pool_cells(ggml_backend_vk_context * ctx, const ggml_cgraph * graph,
+        int gather_idx, int reshape_idx, int score_idx) {
+    const auto * gather = graph->nodes[gather_idx];
+    const auto * reshape = graph->nodes[reshape_idx];
+    const auto * score = graph->nodes[score_idx];
+    if (gather->op != GGML_OP_GET_ROWS || reshape->op != GGML_OP_RESHAPE || score->op != GGML_OP_LIGHTNING_INDEXER ||
+            reshape->src[0] != gather || reshape->view_src != gather || reshape->view_offs != 0 || score->src[1] != reshape) {
+        return false;
+    }
+    const auto * cache = gather->src[0];
+    const auto * cells = gather->src[1];
+    const auto * q = score->src[0];
+    const auto * mask = score->src[3];
+    const size_t block = ggml_type_size(GGML_TYPE_Q8_0);
+    if (!ggml_vk_lightning_indexer_use_bt1(ctx, q, reshape) || q->ne[3] != 1 || mask->ne[3] != 1 ||
+            cache->type != GGML_TYPE_Q8_0 || cache->ne[0] != 128 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+            cache->nb[0] != block || cache->nb[1] < 4 * block || cache->nb[1] % block != 0 ||
+            ggml_nbytes(cache) > UINT32_MAX / 2 || cells->type != GGML_TYPE_I32 || cells->view_src ||
+            cells->ne[0] != reshape->ne[2] || ggml_nrows(cells) != 1 || !ggml_is_contiguous(cells) ||
+            !ggml_is_contiguous(reshape) || reshape->ne[0] != 128 || reshape->ne[1] != 1) {
+        return false;
+    }
+    const int indices[] = {gather_idx, reshape_idx, score_idx};
+    const ggml_op ops[] = {GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER};
+    return ggml_can_fuse_subgraph_ext(graph, indices, 3, ops, &score_idx, 1);
+}
+
+static void ggml_vk_indexer_pool_cells(ggml_backend_vk_context * ctx, vk_context & subctx,
+        const ggml_tensor * cache, const ggml_tensor * cells, ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    const uint32_t keys = cells->ne[0];
+    struct {
+        vk_op_lightning_indexer_push_constants base;
+        uint32_t pool_offset;
+    } pc = {{
+        keys, 4, 1, 1,
+        uint32_t(q->nb[1] / sizeof(float)), uint32_t(q->nb[2] / sizeof(float)), uint32_t(q->nb[3] / sizeof(float)),
+        uint32_t(cache->nb[1]), 0,
+        uint32_t(w->nb[1] / sizeof(float)), uint32_t(w->nb[3] / sizeof(float)),
+        uint32_t(m->nb[1] / sizeof(ggml_fp16_t)), uint32_t(m->nb[3] / sizeof(ggml_fp16_t)),
+        uint32_t(dst->nb[1] / sizeof(float)), uint32_t(dst->nb[3] / sizeof(float)),
+    }, get_misalign_bytes(ctx, cache)};
+    auto pipeline = ctx->device->pipeline_lightning_indexer_bt1_pooled_q8_0;
+    if (keys >= 32768 && getenv("GGML_VK_TRACE_INDEXER_BT1") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: decode indexer pipeline=" << pipeline->name
+                      << " K=q8_0 keys=" << keys << " stride=" << cache->nb[1] << " BT=1" << std::endl;
+        });
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, cache, true),
+         ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m),
+         ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, cells)},
+        pc, {CEIL_DIV(keys, 64), 1, 1});
+}
 void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -14561,7 +14632,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_GET_ROWS:
-        if (ctx->fused_topk_qsa) {
+        if (ctx->fused_indexer_pool_cells) {
+            ggml_vk_indexer_pool_cells(ctx, compute_ctx, src0, src1, cgraph->nodes[node_idx + 2]);
+        } else if (ctx->fused_topk_qsa) {
             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_get_rows(ctx, compute_ctx, src0, src1, node);
@@ -16671,6 +16744,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
+        ctx->fused_indexer_pool_cells = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
@@ -16799,6 +16873,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // with a data dependency on that register. The overlap check still
                 // rejects partial overlaps (different base or size).
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if (i + 2 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_GET_ROWS &&
+                       ggml_vk_indexer_pool_cells_enabled(ctx) && ggml_vk_can_fuse_indexer_pool_cells(ctx, cgraph, i, i + 1, i + 2) &&
+                       get_misalign_bytes(ctx, cgraph->nodes[i]->src[1]) == 0 &&
+                       !ggml_vk_tensors_overlap(cgraph->nodes[i]->src[1], cgraph->nodes[i + 2], false)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_indexer_pool_cells = true;
+                fusion_string = "INDEXER_POOL_CELLS";
+                std::fill_n(op_srcs_fused_elementwise, 3, false);
             } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
                 ctx->fused_topk_qsa = true;
@@ -16913,6 +16995,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
+                ctx->fused_indexer_pool_cells = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
@@ -17409,6 +17492,48 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     // Replace the graph with the new order.
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
+    }
+
+    if (ggml_vk_indexer_pool_cells_enabled(ctx)) {
+        for (int i = 2; i < graph->n_nodes; ++i) {
+            auto * score = graph->nodes[i];
+            if (score->op != GGML_OP_LIGHTNING_INDEXER || score->src[1]->op != GGML_OP_RESHAPE) {
+                continue;
+            }
+            auto * reshape = score->src[1];
+            auto * gather = reshape->src[0];
+            if (gather->op != GGML_OP_GET_ROWS) {
+                continue;
+            }
+            auto ** end = graph->nodes + i;
+            auto ** begin = graph->nodes + std::max(0, i - 32);
+            auto ** g = std::find(begin, end, gather);
+            auto ** r = std::find(g == end ? end : g + 1, end, reshape);
+            if (r == end || !ggml_vk_can_fuse_indexer_pool_cells(ctx, graph, int(g - graph->nodes), int(r - graph->nodes), i)) {
+                continue;
+            }
+            // Keep the gather in place if an intervening node writes either gather input.
+            const auto writes_input = [&](const ggml_tensor * node) {
+                if (is_empty(node)) {
+                    return false;
+                }
+                const auto storage = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+                return storage(node) == storage(gather->src[0]) || storage(node) == storage(gather->src[1]);
+            };
+            if (std::any_of(g + 1, end, writes_input)) {
+                continue;
+            }
+            auto ** dst = g;
+            for (auto ** src = g + 1; src != end; ++src) {
+                if (src != r) {
+                    *dst++ = *src;
+                }
+            }
+            *dst++ = gather;
+            *dst = reshape;
+            params->add_alloc_dep(params->user_data, gather->src[0], score);
+            params->add_alloc_dep(params->user_data, gather->src[1], score);
+        }
     }
 }
 

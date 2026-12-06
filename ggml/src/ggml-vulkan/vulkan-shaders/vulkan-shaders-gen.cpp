@@ -1160,6 +1160,7 @@ void process_shaders() {
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
     string_to_spv("lightning_indexer_bt32_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "32"}}));
     string_to_spv("lightning_indexer_bt1_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "1"}, {"WG_SIZE", "64"}}));
+    string_to_spv("lightning_indexer_bt1_pooled_q8_0", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "1"}, {"WG_SIZE", "64"}, {"POOL_CELLS", "1"}}));
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
