@@ -284,7 +284,7 @@ void main() {
                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
                             } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
-                                FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);
+                                FLOAT_TYPE mv = USE_QUERY_ROWS ? FLOAT_TYPE(0.0) : FLOAT_TYPE(data_m[m_offset + mcol]);
                                 m = f16vec4(mv);
                                 max_mask = max(max_mask, float(mv));
                             } else if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
@@ -336,7 +336,7 @@ void main() {
                             }
                             mask_cache[idx / WorkGroupSize] = m;
                         } else if (USE_SPARSE) {
-                            mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
+                            mask_cache[idx / WorkGroupSize] = f16vec4(USE_QUERY_ROWS ? -1.0 / 0.0 : NEG_FLT16_MAX);
                         }
                     }
                 }

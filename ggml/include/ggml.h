@@ -436,6 +436,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_TOP_K_ROWS,
+        GGML_OP_FLASH_ATTN_QUERY_ROWS,
 
         GGML_OP_COUNT,
     };
@@ -2304,6 +2305,16 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // Attend to the selected K/V rows for each query without a dense mask.
+    // The I32 rows have shape [capacity, n_batch, 1, ne3]. Indices outside the cache are skipped.
+    // The valid indices must be unique and in ascending order. Empty selections produce zero.
+    GGML_API struct ggml_tensor * ggml_flash_attn_query_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * rows,
+            float                 scale);
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 

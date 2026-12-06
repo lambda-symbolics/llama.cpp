@@ -9087,7 +9087,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
         q_to_vec_dot(pq, Q_q, DK);
 
-        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+        const int32_t * rows = nullptr;
+        if (kv_rows) {
+            size_t offset = dst->op == GGML_OP_FLASH_ATTN_QUERY_ROWS
+                ? iq1*kv_rows->nb[1] + iq3*kv_rows->nb[3]
+                : iq3*kv_rows->nb[1];
+            rows = (const int32_t *) ((const char *) kv_rows->data + offset);
+        }
 
         // bias rows of this query and head, queries of all streams are flattened
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
@@ -9109,7 +9115,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             const int64_t ik1 = rows ? rows[ic] : ic;
-            if (ik1 < 0) {
+            if (ik1 < 0 || ik1 >= nek1) {
                 continue;
             }
 
@@ -9692,6 +9698,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
         bool use_tiled = !use_ref &&
+                               dst->op != GGML_OP_FLASH_ATTN_QUERY_ROWS &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
