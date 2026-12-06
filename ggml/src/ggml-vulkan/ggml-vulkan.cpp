@@ -9789,6 +9789,35 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    const bool qsa_cm1 = qsa_q8 && use_sparse && kv_f16 && !tuning_params.flip && gqa_ratio == 8 &&
+                         tuning_params.path == FA_COOPMAT1 && tuning_params.block_rows == 16 &&
+                         tuning_params.block_cols == 64 && tuning_params.row_split == 4 && tuning_params.subgroup_size == 64;
+    if (qsa_cm1) {
+        static const char * tile = getenv("GGML_VK_TRY_QSA_CM1_WAVE32");
+        const uint32_t cols = !tile ? 0 : (strcmp(tile, "64") == 0 ? 64 : (strcmp(tile, "32") == 0 ? 32 : 0));
+        if (cols && ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32 && ctx->device->subgroup_max_size >= 32) {
+            auto candidate = tuning_params;
+            // Each subgroup computes scores for 16 keys.
+            candidate.row_split = cols / 16;
+            candidate.subgroup_size = 32;
+            candidate.workgroup_size = candidate.row_split * candidate.subgroup_size;
+            candidate.block_cols = cols;
+            if (ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, candidate, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                tuning_params = candidate;
+                alignment = candidate.block_cols;
+                aligned = fa_aligned(candidate);
+            }
+        }
+        if (getenv("GGML_VK_TRACE_QSA_CM1") != nullptr) {
+            static std::once_flag trace_once;
+            std::call_once(trace_once, [&]() {
+                std::cerr << "ggml_vulkan: sparse QSA CM1 sg=" << tuning_params.subgroup_size
+                          << " cols=" << tuning_params.block_cols << " workgroup=" << tuning_params.workgroup_size
+                          << " kv=" << KV << " queries=" << neq1 << " bound=" << n_kv_max << std::endl;
+            });
+        }
+    }
+
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
