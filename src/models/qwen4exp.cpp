@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -823,6 +824,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
+        bool                                    compact,
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
@@ -885,6 +887,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+
+    if (compact) {
+        ggml_tensor * rows = ggml_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                                             inp_kpool->n_kv, inp_kpool->n_sel);
+        cb(rows, "indexer_rows", il);
+        return rows;
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -955,7 +964,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     return sel;
 }
 
-// Dense GQA self-attention over the cells that the QSA mask keeps.
+// Attend to the selected cells after storing the new K and V in the cache.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
@@ -998,13 +1007,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-    cb(sel, "kq_mask_qsa", il);
-
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = nullptr;
+    if (sel->op == GGML_OP_TOP_K_ROWS) {
+        auto * dev = model.dev_layer(il);
+        const bool gpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        const bool supports_rows = gpu && ggml_backend_dev_supports_op(dev, sel);
+        bool supports_attn = false;
+        if (supports_rows && n_stream == 1 && sel->ne[1] == q->ne[2]) {
+            auto * fq = ggml_permute(ctx0, q, 0, 2, 1, 3);
+            auto * fk = ggml_permute(ctx0, k, 0, 2, 1, 3);
+            auto * fv = ggml_permute(ctx0, v, 0, 2, 1, 3);
+            auto * attn = ggml_flash_attn_query_rows(ctx0, fq, fk, fv, sel, kq_scale);
+            supports_attn = ggml_backend_dev_supports_op(dev, attn);
+            if (supports_attn) {
+                cb(attn, "fattn_qsa_rows", il);
+                cur = ggml_reshape_2d(ctx0, attn, attn->ne[0]*attn->ne[1], attn->ne[2]);
+            }
+        }
+        if (!cur && std::getenv("GGML_VK_TRACE_QUERY_ROWS")) {
+            fprintf(stderr, "QSA rows fallback: layer=%d device=%s streams=%lld queries=%lld/%lld rows_op=%d attn_op=%d\n",
+                    il, ggml_backend_dev_name(dev), (long long) n_stream,
+                    (long long) sel->ne[1], (long long) q->ne[2], supports_rows, supports_attn);
+        }
+        if (!cur) {
+            auto * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F16, k->ne[2]), 0.0f);
+            sel = ggml_top_k_mask(ctx0, keep, sel->src[0], sel->src[1], sel->src[2], sel->src[3]);
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        }
+    }
+    if (!cur) {
+        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_mask_qsa", il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -1028,7 +1065,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+    static const bool try_compact_qsa = std::getenv("LLAMA_TRY_COMPACT_QSA") != nullptr;
+    const bool compact = try_compact_qsa && qsa && cparams.flash_attn && cparams.fused_top_k_mask &&
+        n_tokens >= 64 && n_tokens <= 896 && ubatch.n_seqs_unq == 1 && n_embd_head == 256 &&
+        n_head == 8*n_head_kv && n_head_kv >= 1 && n_head_kv <= 4 &&
+        inp_kpool->kpool == 4 && inp_kpool->n_kv >= 4*inp_kpool->n_sel && inp_kpool->n_kv <= 176128 &&
+        inp->mctx->type_k() == GGML_TYPE_Q8_0 && inp->mctx->type_v() == GGML_TYPE_Q8_0 &&
+        !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f;
+    if (try_compact_qsa && qsa && !compact && n_tokens >= 64 && inp_kpool->n_kv >= 8192 &&
+            std::getenv("GGML_VK_TRACE_QUERY_ROWS")) {
+        fprintf(stderr, "QSA rows ineligible: layer=%d kv=%lld selected=%lld pool=%u tokens=%u seqs=%u "
+                "flash=%d fused=%d head_width=%lld heads=%lld/%lld types=%s/%s softcap=%d alibi=%g\n",
+                il, (long long) inp_kpool->n_kv, (long long) inp_kpool->n_sel, inp_kpool->kpool,
+                n_tokens, ubatch.n_seqs_unq, cparams.flash_attn, cparams.fused_top_k_mask,
+                (long long) n_embd_head, (long long) n_head, (long long) n_head_kv,
+                ggml_type_name(inp->mctx->type_k()), ggml_type_name(inp->mctx->type_v()),
+                hparams.attn_soft_cap, double(hparams.f_max_alibi_bias));
+    }
+    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, compact, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
