@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "TOP_K_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "top_k_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6876,6 +6880,35 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_kv,
+        int32_t               capacity) {
+    GGML_ASSERT(n_kv > 0 && n_kv <= 176128);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && ggml_is_contiguous(top_k));
+    GGML_ASSERT(score->type == GGML_TYPE_F32 && ggml_is_contiguous(score));
+    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && ggml_is_contiguous(blocks));
+    GGML_ASSERT(extra->type == GGML_TYPE_I32 && ggml_is_contiguous(extra));
+    GGML_ASSERT(top_k->ne[0] > 0 && top_k->ne[0] <= 512 && top_k->ne[0] <= score->ne[0]);
+    GGML_ASSERT(blocks->ne[0] == 4 && blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
+    GGML_ASSERT(extra->ne[0] == 3 && capacity > 0 && capacity <= 4*top_k->ne[0] + 3);
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        GGML_ASSERT(score->ne[d] == top_k->ne[d] && extra->ne[d] == top_k->ne[d]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, capacity, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    ggml_set_op_params_i32(result, 0, n_kv);
+    result->op = GGML_OP_TOP_K_ROWS;
+    result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
+    return result;
+}
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {

@@ -1,0 +1,95 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+const uint MAX_WORDS = 176128 / 32;
+const uint BLOCK_SIZE = 256;
+
+layout(binding = 0, std430) readonly buffer K { int top_k[]; };
+layout(binding = 1, std430) readonly buffer S { uint score_bits[]; };
+layout(binding = 2, std430) readonly buffer B { int pool_idxs[]; };
+layout(binding = 3, std430) readonly buffer E { int tail_idxs[]; };
+layout(binding = 4, std430) writeonly buffer I { int rows[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_top;
+    uint n_pick;
+    uint n_kv_max;
+    uint nem1;
+    uint nem2;
+    uint n_kv;
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint i_offset;
+} p;
+
+shared uint selected[MAX_WORDS];
+shared uint scan[BLOCK_SIZE];
+
+// Match the comparison with negative infinity for every FP32 bit pattern.
+bool is_live(uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+void keep(int cell) {
+    if (cell >= 0 && uint(cell) < p.n_kv) {
+        atomicOr(selected[uint(cell) >> 5], 1u << (uint(cell) & 31u));
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint row = (gl_WorkGroupID.z * p.nem2 + gl_WorkGroupID.y) * p.nem1 + gl_WorkGroupID.x;
+    const uint out_base = p.i_offset + row * p.n_kv_max;
+
+    const uint words = (p.n_kv + 31) / 32;
+    for (uint w = tid; w < words; w += BLOCK_SIZE) {
+        selected[w] = 0;
+    }
+    barrier();
+
+    for (uint j = tid; j < p.n_top + 3; j += BLOCK_SIZE) {
+        if (j >= p.n_top) {
+            keep(tail_idxs[p.e_offset + row * 3 + j - p.n_top]);
+        } else {
+            const int pick = top_k[p.k_offset + row * p.n_top + j];
+            if (pick >= 0 && uint(pick) < p.n_pick && is_live(score_bits[p.s_offset + row * p.n_pick + uint(pick)])) {
+                for (uint k = 0; k < 4; ++k) {
+                    keep(pool_idxs[p.b_offset + uint(pick) * 4 + k]);
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Contiguous word ranges make the prefix scan and bit enumeration ordered.
+    const uint run = (words + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const uint begin = min(tid * run, words);
+    const uint end = min(begin + run, words);
+    uint count = 0;
+    for (uint w = begin; w < end; ++w) {
+        count += bitCount(selected[w]);
+    }
+    scan[tid] = count;
+    barrier();
+    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+        const uint add = tid >= off ? scan[tid - off] : 0u;
+        barrier();
+        scan[tid] += add;
+        barrier();
+    }
+
+    const uint total = scan[BLOCK_SIZE - 1];
+    uint slot = scan[tid] - count;
+    for (uint w = begin; w < end && slot < p.n_kv_max; ++w) {
+        uint bits = selected[w];
+        while (bits != 0 && slot < p.n_kv_max) {
+            rows[out_base + slot++] = int(w * 32 + uint(findLSB(bits)));
+            bits &= bits - 1;
+        }
+    }
+    for (uint s = min(total, p.n_kv_max) + tid; s < p.n_kv_max; s += BLOCK_SIZE) {
+        rows[out_base + s] = -1;
+    }
+}
