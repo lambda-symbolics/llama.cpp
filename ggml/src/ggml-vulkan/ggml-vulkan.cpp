@@ -7634,7 +7634,18 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
+    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
+    const bool qwen_q6_split_shape = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_support &&
+        !ctx->device->coopmat2 && !qx_needs_dequant && src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32 &&
+        ne11 == 512 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1) &&
+        ((ne01 == 12288 && ne10 == 2048 && y_kernel_type == GGML_TYPE_Q8_1) ||
+         (ne01 ==  2048 && ne10 == 4096 && y_kernel_type == GGML_TYPE_F16));
+    if (!disable_split_k && qwen_q6_split_shape) {
+        static const char * q6_splits = getenv("GGML_VK_TRY_Q6_PREFILL_SPLITS");
+        if (q6_splits && q6_splits[0] >= '1' && q6_splits[0] <= '4' && q6_splits[1] == '\0') {
+            split_k = q6_splits[0] - '0';
+        }
+    }
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
@@ -7644,9 +7655,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
-    if (qwen_dense_f16_shape && getenv("GGML_VK_TRACE_DENSE_K") != nullptr) {
-        static std::once_flag trace_once[2];
-        std::call_once(trace_once[src0->type == GGML_TYPE_Q6_K], [&]() {
+    if ((qwen_dense_f16_shape || qwen_q6_split_shape) && getenv("GGML_VK_TRACE_DENSE_K") != nullptr) {
+        static std::once_flag trace_once[3];
+        const int shape = src0->type == GGML_TYPE_Q5_K ? 0 : (ne01 == 2048 ? 1 : 2);
+        std::call_once(trace_once[shape], [&]() {
             std::cerr << "ggml_vulkan: dense K pipeline=" << pipeline->name
                       << " A=" << ggml_type_name(mmp_type_a) << " B=" << ggml_type_name(mmp_type_b)
                       << " m=" << ne01 << " n=" << ne11 << " k=" << ne10
