@@ -2970,8 +2970,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (!narrow.empty() && ggml_vk_matmul_shmem_support(device, narrow[0].warptile, true, key.type_a)) {
                     // Keep the default map for every other routed shape and for fallback.
                     narrow[0].narrow_n_max = 0;
-                    key.qwen_bn16 = true;
+                key.id_tile = vk_matmul_id_tile::qwen_bn16;
                     create_mm_pipelines(key, narrow, name + "_qwen_bn16", len, data, pc_size, pc, cm1_spec, false, true, 0, true, true);
+                }
+            }
+
+            if (key.mul_mat_id && key.type_b == GGML_TYPE_F16 && device->architecture == AMD_RDNA3 &&
+                    (key.type_a == GGML_TYPE_IQ2_XXS || key.type_a == GGML_TYPE_IQ3_S) &&
+                    device->subgroup_size_control && device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64 &&
+                    device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16 &&
+                    device->properties.limits.maxComputeWorkGroupInvocations >= 64 &&
+                    device->properties.limits.maxComputeWorkGroupSize[0] >= 64 &&
+                    getenv("GGML_VK_TRY_GSQ_ROUTED_64X32") != nullptr) {
+                // One wave64 computes the full 64-by-32 tile.
+                const std::vector<uint32_t> wt = {64, 64, 32, 32, 64, 32, 2, 16, 16, 16, 64};
+                if (ggml_vk_matmul_shmem_support(device, wt, true, key.type_a)) {
+                    key.id_tile = vk_matmul_id_tile::gsq_64x32;
+                    create_mm_pipelines(key, {{wt, {64, 32, 1}, 32}}, name + "_gsq_64x32",
+                                        len, data, pc_size, pc, cm1_spec, false, true, 0, true, true);
                 }
             }
         };
@@ -7206,9 +7222,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false, bool qwen_bn16 = false) {
+        bool mul_mat_id = false, bool stream_k = false, vk_matmul_id_tile id_tile = vk_matmul_id_tile::default_tile) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, qwen_bn16};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, id_tile};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -8858,7 +8874,17 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             ggml_is_contiguous(src1) && !qx_needs_dequant;
     if (qwen_iq2_shape && getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr) {
         const auto * narrow = ggml_vk_get_mul_mat_mat_pipeline_map(
-                ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, true);
+                ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, vk_matmul_id_tile::qwen_bn16);
+        if (narrow != nullptr) {
+            mmp_map = narrow;
+        }
+    }
+    const bool gsq_64x32_shape = gsq_routed_f16_shape && nei1 == 896 && !qx_needs_dequant &&
+            src1->type == GGML_TYPE_F32 && y_kernel_type == GGML_TYPE_F16 &&
+            (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ3_S);
+    if (gsq_64x32_shape && getenv("GGML_VK_TRY_GSQ_ROUTED_64X32") != nullptr) {
+        const auto * narrow = ggml_vk_get_mul_mat_mat_pipeline_map(
+                ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, vk_matmul_id_tile::gsq_64x32);
         if (narrow != nullptr) {
             mmp_map = narrow;
         }
@@ -8883,6 +8909,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    if (gsq_64x32_shape && getenv("GGML_VK_TRACE_GSQ_ROUTED_64X32") != nullptr) {
+        static std::once_flag trace[GGML_TYPE_COUNT];
+        std::call_once(trace[src0->type], [&]() {
+            std::cerr << "ggml_vulkan: GSQ routed tile A=" << ggml_type_name(src0->type)
+                      << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
+                      << " tokens=" << nei1 << " tile=" << pipeline->wg_denoms[0] << "x" << bn
+                      << " max_tiles=" << max_tiles << " row_ids_offset=" << row_ids_offset
+                      << " row_map_words=" << row_map_words << std::endl;
+        });
     }
     if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
