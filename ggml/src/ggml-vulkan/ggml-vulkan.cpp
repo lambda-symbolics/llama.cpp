@@ -4390,15 +4390,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt32_f32[k_type], prefill_name.c_str(), lightning_indexer_bt32_f32_len, lightning_indexer_bt32_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
         }
     }
-#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
     const char * try_indexer_wmma = getenv("GGML_VK_TRY_GSQ_INDEXER_WMMA");
     const auto & indexer_limits = device->properties.limits;
     if (try_indexer_wmma && strcmp(try_indexer_wmma, "1") == 0 &&
         device->architecture == AMD_RDNA3 && device->fp16 && device->coopmat1_fa_support &&
+        device->coopmat_m1_per_element_ops &&
         device->coopmat_support_16x16x16_f32acc && device->subgroup_size_control &&
         device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 &&
         indexer_limits.maxComputeWorkGroupInvocations >= 128 && indexer_limits.maxComputeWorkGroupSize[0] >= 128 &&
-        indexer_limits.maxComputeSharedMemorySize >= (64 * 136 + 32 * 128) * 2 + (64 * 32 + 32) * 4) {
+        indexer_limits.maxComputeSharedMemorySize >= (64 * 136 + 32 * 128) * 2 + 32 * 4) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_wmma_f32, "lightning_indexer_wmma_f32",
             lightning_indexer_wmma_f32_cm1_len, lightning_indexer_wmma_f32_cm1_data, "main", 5,
             sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
