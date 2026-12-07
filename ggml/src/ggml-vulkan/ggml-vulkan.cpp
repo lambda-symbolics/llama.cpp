@@ -7584,6 +7584,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ((src0->type == GGML_TYPE_Q5_K && ne01 == 8192 && ne10 == 256) ||
          (src0->type == GGML_TYPE_Q6_K && ne01 == 2048 && ne10 == 4096));
     static const bool force_dense_f16 = getenv("GGML_VK_TRY_DENSE_K_F16") != nullptr;
+    const bool gsq_dense_896_shape = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_support &&
+            !ctx->device->coopmat2 && src1->type == GGML_TYPE_F32 && ne11 == 896 &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && !x_non_contig && ggml_is_contiguous(src1) &&
+            (((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+              (((ne01 == 12288 || ne01 == 8192) && ne10 == 2048) || (ne01 == 2048 && ne10 == 4096))) ||
+             (src0->type == GGML_TYPE_Q8_0 && ((ne01 == 2048 && ne10 == 512) || (ne01 == 512 && ne10 == 2048))));
+    static const bool try_gsq_dense_896 = getenv("GGML_VK_TRY_GSQ_DENSE_896_F16") != nullptr;
+    const bool gsq_dense_896_f16 = gsq_dense_896_shape && try_gsq_dense_896 &&
+            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst)) != nullptr;
     const bool qwen_hc_up_shape = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_support &&
         src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
         ne01 == 8192 && ne11 == 896 && ne10 == 256 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
@@ -7591,7 +7600,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     static const bool force_hc_up_f16 = getenv("GGML_VK_TRY_HC_UP_F16") != nullptr;
     const bool hc_up_f16 = qwen_hc_up_shape && force_hc_up_f16 && ggml_vk_src1_prec_allows_q8(dst) &&
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst)) != nullptr;
-    const bool can_quantize_y = !(qwen_dense_f16_shape && force_dense_f16) && !hc_up_f16 &&
+    const bool can_quantize_y = !(qwen_dense_f16_shape && force_dense_f16) && !hc_up_f16 && !gsq_dense_896_f16 &&
                                 (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
@@ -7651,6 +7660,16 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
+    if (gsq_dense_896_shape && getenv("GGML_VK_TRACE_GSQ_DENSE_896_F16") != nullptr) {
+        static std::once_flag trace[3][3];
+        const int weight = src0->type == GGML_TYPE_Q4_K ? 0 : (src0->type == GGML_TYPE_Q5_K ? 1 : 2);
+        const int shape = ne01 == 2048 ? 0 : (ne01 == 8192 || ne01 == 512 ? 1 : 2);
+        std::call_once(trace[weight][shape], [&]() {
+            std::cerr << "ggml_vulkan: GSQ dense A=" << ggml_type_name(mmp_type_a)
+                      << " B=" << ggml_type_name(mmp_type_b) << " pipeline=" << pipeline->name
+                      << " m=" << ne01 << " n=" << ne11 << " k=" << ne10 << std::endl;
+        });
+    }
     if (qwen_dense_f16_shape && getenv("GGML_VK_TRACE_DENSE_K") != nullptr) {
         static std::once_flag trace_once[2];
         std::call_once(trace_once[src0->type == GGML_TYPE_Q6_K], [&]() {
