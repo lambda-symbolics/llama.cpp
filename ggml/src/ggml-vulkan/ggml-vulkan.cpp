@@ -4390,6 +4390,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt32_f32[k_type], prefill_name.c_str(), lightning_indexer_bt32_f32_len, lightning_indexer_bt32_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
         }
     }
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    const char * try_indexer_wmma = getenv("GGML_VK_TRY_GSQ_INDEXER_WMMA");
+    const auto & indexer_limits = device->properties.limits;
+    if (try_indexer_wmma && strcmp(try_indexer_wmma, "1") == 0 &&
+        device->architecture == AMD_RDNA3 && device->fp16 && device->coopmat1_fa_support &&
+        device->coopmat_support_16x16x16_f32acc && device->subgroup_size_control &&
+        device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 &&
+        indexer_limits.maxComputeWorkGroupInvocations >= 128 && indexer_limits.maxComputeWorkGroupSize[0] >= 128 &&
+        indexer_limits.maxComputeSharedMemorySize >= (64 * 136 + 32 * 128) * 2 + (64 * 32 + 32) * 4) {
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_wmma_f32, "lightning_indexer_wmma_f32",
+            lightning_indexer_wmma_f32_cm1_len, lightning_indexer_wmma_f32_cm1_data, "main", 5,
+            sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+    }
+#endif
     if (device->architecture == AMD_RDNA3) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_f32, "lightning_indexer_bt1_f32", lightning_indexer_bt1_f32_len, lightning_indexer_bt1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_pooled_q8_0, "lightning_indexer_bt1_pooled_q8_0", lightning_indexer_bt1_pooled_q8_0_len, lightning_indexer_bt1_pooled_q8_0_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants) + sizeof(uint32_t), {1, 1, 1}, {(uint32_t)GGML_TYPE_Q8_0, fa_block_bytes(GGML_TYPE_Q8_0)}, 1, true);
@@ -11094,6 +11108,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_LIGHTNING_INDEXER:
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
             if (ggml_vk_lightning_indexer_use_bt32(ctx, src0, src1)) {
+                if (src1->type == GGML_TYPE_F32 && ctx->device->pipeline_lightning_indexer_wmma_f32) {
+                    return ctx->device->pipeline_lightning_indexer_wmma_f32;
+                }
                 return ctx->device->pipeline_lightning_indexer_bt32_f32[src1->type];
             }
             if (ggml_vk_lightning_indexer_use_bt1(ctx, src0, src1)) {
@@ -12345,6 +12362,15 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     // Match the token tile of the selected shader.
     const bool use_bt1 = ggml_vk_lightning_indexer_use_bt1(ctx, q, k);
     const uint32_t bt = use_bt1 ? 1 : (ggml_vk_lightning_indexer_use_bt32(ctx, q, k) ? 32 : 8);
+    if (bt == 32 && n_tokens == 896 && getenv("GGML_VK_TRACE_GSQ_INDEXER_WMMA") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: GSQ indexer pipeline=" << pipeline->name
+                      << " K=" << ggml_type_name(k->type) << " width=" << q->ne[0] << " heads=" << n_heads
+                      << " queries=" << n_tokens << " keys=" << n_kv << " streams=" << n_streams
+                      << " K-strides=" << k->nb[2] << "," << k->nb[3] << " BT=" << bt << std::endl;
+        });
+    }
     if (n_tokens == 1 && n_heads == 4 && n_kv >= 32768 && getenv("GGML_VK_TRACE_INDEXER_BT1") != nullptr) {
         static std::once_flag trace_once;
         std::call_once(trace_once, [&]() {

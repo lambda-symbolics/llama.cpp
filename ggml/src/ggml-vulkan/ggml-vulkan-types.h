@@ -1043,6 +1043,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_bt32_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_wmma_f32;
     vk_pipeline pipeline_lightning_indexer_bt1_f32;
     vk_pipeline pipeline_lightning_indexer_bt1_pooled_q8_0;
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128

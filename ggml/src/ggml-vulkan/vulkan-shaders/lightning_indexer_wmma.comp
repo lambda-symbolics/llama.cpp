@@ -1,0 +1,113 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+
+const uint HEAD_SIZE = 128;
+const uint BK = 64;
+const uint BT = 32;
+const uint TILE = 16;
+const uint WG_SIZE = 128;
+const uint K_STRIDE = HEAD_SIZE + 8;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBuf { float k[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared float16_t k_tile[BK * K_STRIDE];
+shared float16_t q_tile[BT * HEAD_SIZE];
+shared float products[BT * BK];
+shared float w_tile[BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint key0 = gl_WorkGroupID.x * BK;
+    const uint token0 = gl_WorkGroupID.y * BT;
+    const uint stream = gl_WorkGroupID.z;
+
+    [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE; i += WG_SIZE) {
+        const uint row = i / HEAD_SIZE;
+        const uint d = i % HEAD_SIZE;
+        const uint key = key0 + row;
+        k_tile[row * K_STRIDE + d] = float16_t(key < n_kv ? k[(key * k_nb2 + stream * k_nb3) / 4 + d] : 0.0);
+    }
+
+    float score[BT * BK / WG_SIZE];
+    [[unroll]] for (uint j = 0; j < BT * BK / WG_SIZE; ++j) {
+        score[j] = 0.0;
+    }
+
+    // Four wave32 subgroups cover the four key tiles. Each computes both token tiles.
+    const uint key_tile = gl_SubgroupID * TILE;
+    for (uint h = 0; h < n_heads; ++h) {
+        barrier();
+        [[unroll]] for (uint i = tid; i < BT * HEAD_SIZE; i += WG_SIZE) {
+            const uint token = token0 + i / HEAD_SIZE;
+            const uint d = i % HEAD_SIZE;
+            q_tile[i] = float16_t(token < n_tokens ? q[h * q_nb1 + token * q_nb2 + stream * q_nb3 + d] : 0.0);
+        }
+        if (tid < BT) {
+            const uint token = token0 + tid;
+            w_tile[tid] = token < n_tokens ? weights[h + token * w_nb1 + stream * w_nb3] : 0.0;
+        }
+        barrier();
+
+        coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> lo =
+            coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> hi = lo;
+        [[unroll]] for (uint d = 0; d < HEAD_SIZE; d += TILE) {
+            coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> q_lo;
+            coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> q_hi;
+            coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> keys;
+            coopMatLoad(q_lo, q_tile, d, HEAD_SIZE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(q_hi, q_tile, TILE * HEAD_SIZE + d, HEAD_SIZE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(keys, k_tile, key_tile * K_STRIDE + d, K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            lo = coopMatMulAdd(q_lo, keys, lo);
+            hi = coopMatMulAdd(q_hi, keys, hi);
+        }
+        coopMatStore(lo, products, key_tile, BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(hi, products, TILE * BK + key_tile, BK, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        [[unroll]] for (uint j = 0; j < BT * BK / WG_SIZE; ++j) {
+            const uint i = tid + j * WG_SIZE;
+            score[j] += max(products[i], 0.0) * w_tile[i / BK];
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < BT * BK / WG_SIZE; ++j) {
+        const uint i = tid + j * WG_SIZE;
+        const uint key = key0 + i % BK;
+        const uint token = token0 + i / BK;
+        if (key < n_kv && token < n_tokens) {
+            const uint mask_offset = key + token * m_nb1 + (stream % n_masks) * m_nb3;
+            dst[key + token * d_nb1 + stream * d_nb3] = score[j] + float(mask[mask_offset]);
+        }
+    }
+}
