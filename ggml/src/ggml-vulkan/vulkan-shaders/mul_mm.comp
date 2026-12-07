@@ -343,7 +343,6 @@ void main() {
 
 #ifdef MUL_MAT_ID
     load_row_ids(row_begin);
-    uint required_work_items = _ne1 * BK / LOAD_VEC_B_EFF / LOAD_VEC_BATCH_B;
     uint required_warp_c = (_ne1 + WN - 1) / WN;
 #endif
 
@@ -402,19 +401,22 @@ void main() {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
-        #ifdef MUL_MAT_ID
-        if (gl_LocalInvocationID.x < required_work_items) {
-        #endif
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
 #if !defined(MUL_MAT_ID)
             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
 #else
-            load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+            const uint col = loadc_b + l;
+            if (col < _ne1) {
+                load_b_to_shmem(pos_b, loadr_b, col, ic, _ne1, block, end_k);
+            } else if (col < BN) {
+                // The last active fragment can read columns past the last routed token.
+                const uint pairs = LOAD_VEC_B_EFF * LOAD_VEC_BATCH_B / 2;
+                [[unroll]] for (uint s = 0; s < pairs; ++s) {
+                    buf_b[col * SHMEM_STRIDE + loadr_b * pairs + s] = FLOAT_TYPEV2(0.0f);
+                }
+            }
 #endif
         }
-        #ifdef MUL_MAT_ID
-        }
-        #endif
 
         barrier();
 
