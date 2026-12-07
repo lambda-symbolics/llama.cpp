@@ -9837,6 +9837,41 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    if (gather_q8 && use_sparse && gqa_ratio == 8 && tuning_params.path == FA_COOPMAT1 &&
+        !tuning_params.flip && tuning_params.block_rows == 16 && tuning_params.block_cols == 64 &&
+        tuning_params.row_split == 4 && tuning_params.subgroup_size == 64) {
+        static const char * stage_cols = getenv("GGML_VK_TRY_QSA_Q8_STAGE");
+        const bool stage_64 = stage_cols != nullptr && strcmp(stage_cols, "64") == 0;
+        // Each softmax subgroup needs at least one key per lane.
+        const bool stage_32 = stage_cols != nullptr && strcmp(stage_cols, "32") == 0 &&
+                              ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32 &&
+                              ctx->device->subgroup_max_size >= 32;
+        if (stage_32 || stage_64) {
+            auto staged = tuning_params;
+            if (stage_32) {
+                staged.block_cols = 32;
+                staged.row_split = 2;
+                staged.subgroup_size = 32;
+                staged.workgroup_size = staged.row_split * staged.subgroup_size;
+            }
+            staged.shmem_staging = 1;
+            if (ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, staged, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                tuning_params = staged;
+                alignment = staged.block_cols;
+                aligned = fa_aligned(staged);
+            }
+        }
+        static const bool trace_stage = getenv("GGML_VK_TRACE_QSA_Q8_STAGE") != nullptr;
+        if (trace_stage) {
+            static std::once_flag trace_once;
+            std::call_once(trace_once, [&]() {
+                std::cerr << "ggml_vulkan: direct Q8 sparse CM1 staging=" << tuning_params.shmem_staging
+                          << " cols=" << tuning_params.block_cols << " sg=" << tuning_params.subgroup_size
+                          << " kv=" << KV << " queries=" << neq1 << " bound=" << n_kv_max << std::endl;
+            });
+        }
+    }
+
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
