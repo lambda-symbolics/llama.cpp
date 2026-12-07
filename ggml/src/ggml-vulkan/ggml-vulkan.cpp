@@ -8802,9 +8802,14 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #endif
     const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
-    // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
+    const bool gsq_routed_f16_shape = ctx->device->architecture == AMD_RDNA3 &&
+            !x_non_contig && ne00 == 2048 && ne01 == 512 && n_as == 256 && src0->ne[3] == 1 &&
+            nei0 == 8 && (nei1 == 512 || nei1 == 896) && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ne11 == 1 && ne12 == nei1 && ne13 == 1 && ggml_is_contiguous(src1);
+    static const bool try_gsq_routed_f16 = getenv("GGML_VK_TRY_GSQ_ROUTED_F16") != nullptr;
+    // The F16 preference leaves the available Q8_1 pipelines ahead of F16.
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
-                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                              (ctx->device->vendor_id == VK_VENDOR_ID_INTEL || (try_gsq_routed_f16 && gsq_routed_f16_shape)) &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -8859,6 +8864,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
+            ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
+        static std::once_flag trace[2][GGML_TYPE_COUNT];
+        std::call_once(trace[nei1 == 896][src0->type], [&]() {
+            std::cerr << "ggml_vulkan: GSQ routed A=" << ggml_type_name(src0->type)
+                      << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
+                      << " m=" << ne01 << " k=" << ne00 << " tokens=" << nei1 << std::endl;
+        });
     }
     if (qwen_iq2_shape && getenv("GGML_VK_TRACE_QWEN_MMID") != nullptr) {
         static std::once_flag trace_xs_once;
