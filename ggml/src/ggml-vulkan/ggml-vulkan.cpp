@@ -8853,8 +8853,21 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                               (ctx->device->vendor_id == VK_VENDOR_ID_INTEL || (try_gsq_routed_f16 && gsq_routed_f16_shape)) &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
-                                        ggml_prec_get_acc(dst), true, can_quantize_y, prefer_f16_b);
+    static const bool try_majorana_routed_f16 = [] {
+        const char * flag = getenv("GGML_VK_TRY_MAJORANA_ROUTED_F16");
+        return flag && strcmp(flag, "1") == 0;
+    }();
+    const bool majorana_routed_shape = ctx->device->architecture == AMD_RDNA3 &&
+            !x_non_contig && src0->type == GGML_TYPE_Q2_K && ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+            nei0 == 8 && nei1 == 256 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            src1->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == nei1 && ne13 == 1 && ggml_is_contiguous(src1);
+    const bool use_majorana_routed_f16 = try_majorana_routed_f16 &&
+            majorana_routed_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
+            ggml_vk_src1_prec_allows_q8(dst) &&
+            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst), true) != nullptr;
+
+    const ggml_type y_kernel_type = use_majorana_routed_f16 ? GGML_TYPE_F16 :
+            ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, ggml_prec_get_acc(dst), true, can_quantize_y, prefer_f16_b);
 
     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
@@ -8905,6 +8918,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    static const bool trace_majorana_routed = getenv("GGML_VK_TRACE_MAJORANA_ROUTED") != nullptr;
+    if (trace_majorana_routed && majorana_routed_shape) {
+        static std::once_flag trace;
+        std::call_once(trace, [&]() {
+            std::cerr << "ggml_vulkan: Majorana routed A=" << ggml_type_name(src0->type)
+                      << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
+                      << " m=" << ne01 << " k=" << ne00 << " tokens=" << nei1
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << bn << std::endl;
+        });
     }
     if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
