@@ -2175,6 +2175,15 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_relative_pos_axes(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(n_stream == 1 && ubatch->n_seqs_unq == 1);
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_vector(dst) && ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->ne[0] == int64_t(n_kv) + ubatch->n_tokens);
+    std::vector<int32_t> axes(dst->ne[0]);
+    GGML_ASSERT(llama_relative_pos_pack(axes.data(), v_cells.at(0), n_kv, ubatch->pos, ubatch->n_tokens));
+    ggml_backend_tensor_set(dst, axes.data(), 0, ggml_nbytes(dst));
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3210,6 +3219,10 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return kv->get_n_stream();
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3285,6 +3298,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_relative_pos_axes(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_relative_pos_axes(dst, ubatch, get_n_kv());
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

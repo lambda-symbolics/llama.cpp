@@ -839,6 +839,7 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    ggml_tensor * self_rel_pos_axes = nullptr; // I32 [n_kv + n_batch]
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1374,7 +1375,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+                   bool   bias_positions = false) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

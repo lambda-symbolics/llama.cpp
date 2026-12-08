@@ -1474,6 +1474,18 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
+static bool use_rel_pos_axes(const llama_cparams & cparams, const llama_ubatch & ubatch,
+        const llama_kv_cache_context * base, uint32_t extent) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("LLAMA_TRY_REL_POS_AXES");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    return enabled && cparams.flash_attn && cparams.offload_kqv && cparams.causal_attn && !cparams.training &&
+           ubatch.n_seqs_unq == 1 && ubatch.n_tokens >= 64 && base->get_n_stream() == 1 &&
+           base->get_n_kv() >= 8192 && extent == 1024 && base->type_k() == GGML_TYPE_Q8_0 &&
+           base->type_v() == GGML_TYPE_Q4_0;
+}
+
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
@@ -1489,6 +1501,9 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos->buffer) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+    }
+    if (self_rel_pos_axes && self_rel_pos_axes->buffer) {
+        attn_ctx->get_base()->set_input_relative_pos_axes(self_rel_pos_axes, ubatch);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1540,6 +1555,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    res &= (self_rel_pos_axes != nullptr) == use_rel_pos_axes(params.cparams, params.ubatch, attn_ctx->get_base(), extent);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -3208,7 +3224,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+                bool   bias_positions) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3227,6 +3244,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(!bias_positions || (use_flash_attn && bias && !kv_rows && n_stream == 1));
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3256,7 +3274,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        if (bias_positions) {
+            ggml_flash_attn_ext_set_bias_positions(cur, bias, bias_idxs);
+        } else {
+            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        }
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -3791,7 +3813,8 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias = nullptr,
-        ggml_tensor * bias_idxs = nullptr) {
+        ggml_tensor * bias_idxs = nullptr,
+               bool   bias_positions = false) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3858,7 +3881,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), bias_positions);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4527,6 +4550,13 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
+    if (use_rel_pos_axes(cparams, ubatch, attn_ctx->get_base(), extent)) {
+        const int64_t n_kv = attn_ctx->get_base()->get_n_kv();
+        inp->self_rel_pos_axes = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv + ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos_axes);
+        ggml_set_name(inp->self_rel_pos_axes, "attn_inp_rel_pos_axes");
+    }
+
     inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
@@ -4553,9 +4583,18 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    bool bias_positions = false;
+    if (!is_swa && inp->self_rel_pos_axes && bias && bias->ne[0] == int64_t(inp->extent) + 1) {
+        const auto dev = model.dev_layer(il);
+        const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        bias_positions = reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    }
+    if (bias_positions) {
+        bias_idxs = inp->self_rel_pos_axes;
+    }
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias, bias_idxs);
+            sinks, nullptr, kq_scale, il, bias, bias_idxs, bias_positions);
 }
 
 void llm_graph_context::build_dense_out(
