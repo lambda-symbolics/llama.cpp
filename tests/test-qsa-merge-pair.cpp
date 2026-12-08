@@ -199,10 +199,14 @@ int main(int argc, char ** argv) {
     const fixture gpu(argv[1], std::stoul(argv[2]));
     const std::vector<row> edge = {{}, {}, {2, 4}, {}, {}, {1, 5}, {0, 2}, {0, 2}, {1, 3}, {2, 4},
                                   {1, 2, 4, 9}, {4, 7, 9, 10}, {31}};
+    row repeated(65);
+    std::iota(repeated.begin(), repeated.end(), 10);
+    const std::vector<row> boundaries = {repeated, repeated, {40}, repeated, repeated, {74}};
     const auto deep = deep_queries();
     for (bool dedup : {false, true}) {
         assert(check(gpu, edge, 4, dedup) == (dedup ? 17 : 21));
         assert(check(gpu, {{5}, {5}}, 1, dedup) == (dedup ? 1 : 2));
+        assert(check(gpu, boundaries, 65, dedup) == (dedup ? 195 : 262));
         const size_t visits = check(gpu, deep, 2051, dedup);
         assert(visits == (dedup ? 776704 : 1049344));
         std::printf("%s: %zu visits at depth 131072\n", dedup ? "union" : "duplicate merge", visits);
