@@ -4,6 +4,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+static constexpr uint32_t FA_FLAG_PAIRED_QUERY_ROWS = 2048;
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -2553,7 +2554,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const void * spv_data;
             size_t spv_size;
             const char *name;
-            if (bf16_kv) {
+            if (fa.first.flags & FA_FLAG_PAIRED_QUERY_ROWS) {
+                GGML_ASSERT(!bf16_kv && !flip && f32acc);
+                spv_data = flash_attn_f32_f16_cm1_paired_rows_data;
+                spv_size = flash_attn_f32_f16_cm1_paired_rows_len;
+                name = "flash_attn_qsa_pair_cm1";
+            } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
                 if (!device->coopmat_bf16_support) continue;
                 if (flip) {
@@ -4330,6 +4336,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     if (top_k_mask_wg == 256 && device->properties.limits.maxComputeSharedMemorySize >= 23040) {
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows, "qsa_direct_rows", qsa_direct_rows_len, qsa_direct_rows_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {}, 1);
+        if (device->architecture == AMD_RDNA3 && getenv("GGML_VK_TRY_PAIRED_QSA")) {
+            ggml_vk_create_pipeline(device, device->pipeline_qsa_merge_pair, "qsa_merge_pair", qsa_merge_pair_len, qsa_merge_pair_data,
+                                    "main", 2, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1);
+        }
     }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
@@ -9878,6 +9888,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
     }
+    const bool paired_rows = rows && rows->op == GGML_OP_TOP_K_ROWS && ggml_is_contiguous(rows) &&
+        ctx->device->pipeline_qsa_merge_pair && f32acc && k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+        !mask && !sinks && !bias_indexed && max_bias == 0.0f && logit_softcap == 0.0f &&
+        HSK == 256 && HSV == 256 && gqa_ratio == 8 && neq1 == 896 && neq3 == 1 && nek2 == 2 &&
+        KV >= 16384 && n_kv_max == 2051 && fa_pipeline_state.subgroup_size == 64 &&
+        fa_pipeline_state.Br == 16 && fa_pipeline_state.Bc == 64;
+    if (paired_rows) {
+        fa_pipeline_state.flags |= FA_FLAG_PAIRED_QUERY_ROWS;
+        fa_pipeline_state.gqa_tok = 2;
+        workgroups_x /= 2;
+        N = 2 * gqa_ratio;
+    }
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
@@ -10072,11 +10094,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
     const uint64_t sparse_idx_size = compact_mask
         ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
-        : 0;
-    vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
+        : paired_rows ? sizeof(uint32_t) * uint64_t(workgroups_x) * (2 * n_kv_max + 1) : 0;
+    vk_pipeline sparse_compact_pipeline = paired_rows ? ctx->device->pipeline_qsa_merge_pair :
+        ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
-    if (compact_mask) {
+    if (sparse_idx_size) {
         ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
         if (ctx->prealloc_size_y < sparse_idx_size) {
             ctx->prealloc_size_y = sparse_idx_size;
@@ -10106,8 +10129,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (compact_mask) {
         indices_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
     }
-    if (use_mask_opt || compact_mask) {
-        // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
+    if (use_mask_opt || sparse_idx_size) {
+        // These paths overwrite any matmul input converted into prealloc_y.
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
@@ -10205,6 +10228,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
+    if (paired_rows) {
+        const vk_subbuffer pairs_buf = {ctx->prealloc_y, 0, sparse_idx_size};
+        const std::array<uint32_t, 3> pair_pc = {nem1, uint32_t(n_kv_max), 1};
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, sparse_compact_pipeline, {indices_buf, pairs_buf},
+                                  pair_pc, {workgroups_x, 1, 1});
+        ggml_vk_sync_buffers(ctx, subctx);
+        indices_buf = pairs_buf;
+        if (getenv("GGML_VK_TRACE_QUERY_ROWS")) {
+            fprintf(stderr, "Vulkan QSA paired rows: kv=%u queries=%u capacity=%d pairs=%u split_k=%u type=%s\n",
+                    KV, nem1, n_kv_max, workgroups_x, split_k, ggml_type_name(k_type_eff));
+        }
+    }
     const vk_flash_attn_push_constants pc = { N, KV,
                                               (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3,
                                               (uint32_t)neq2, (uint32_t)nek1,
@@ -10324,7 +10360,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_dequant_kv) {
         ctx->prealloc_x_need_sync = true;
     }
-    if (use_mask_opt || compact_mask) {
+    if (use_mask_opt || sparse_idx_size) {
         ctx->prealloc_y_need_sync = true;
     }
 }
