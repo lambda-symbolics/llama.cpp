@@ -9896,6 +9896,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         fa_pipeline_state.Br == 16 && fa_pipeline_state.Bc == 64;
     if (paired_rows) {
         fa_pipeline_state.flags |= FA_FLAG_PAIRED_QUERY_ROWS;
+        static const bool reuse_paired_rows = getenv("GGML_VK_TRY_QSA_REUSE_PAIRED_ROWS") != nullptr;
+        if (reuse_paired_rows) {
+            fa_pipeline_state.flags |= 4096;
+        }
         fa_pipeline_state.gqa_tok = 2;
         workgroups_x /= 2;
         N = 2 * gqa_ratio;
@@ -10237,8 +10241,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
         indices_buf = pairs_buf;
         if (getenv("GGML_VK_TRACE_QUERY_ROWS")) {
-            fprintf(stderr, "Vulkan QSA paired rows: kv=%u queries=%u capacity=%d pairs=%u split_k=%u type=%s\n",
-                    KV, nem1, n_kv_max, workgroups_x, split_k, ggml_type_name(k_type_eff));
+            fprintf(stderr, "Vulkan QSA paired rows: kv=%u queries=%u capacity=%d pairs=%u split_k=%u type=%s reuse=%d\n",
+                    KV, nem1, n_kv_max, workgroups_x, split_k, ggml_type_name(k_type_eff), (fa_pipeline_state.flags & 4096) != 0);
         }
     }
     const vk_flash_attn_push_constants pc = { N, KV,
