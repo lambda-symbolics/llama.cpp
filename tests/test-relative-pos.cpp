@@ -49,6 +49,17 @@ static std::unique_ptr<int32_t[]> candidate(const llama_kv_cells & cells, uint32
     return data;
 }
 
+static void check_axes(const llama_kv_cells & cells, uint32_t n_kv, const std::vector<llama_pos> & queries,
+        int32_t extent, const std::vector<int32_t> & expected) {
+    std::vector<int32_t> axes(size_t(n_kv) + queries.size());
+    require(llama_relative_pos_pack(axes.data(), cells, n_kv, queries.data(), queries.size()));
+    for (size_t t = 0; t < queries.size(); ++t) {
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            require(llama_relative_pos_bin(axes[n_kv + t], axes[j], extent) == uint32_t(expected[t*n_kv + j]));
+        }
+    }
+}
+
 static void check(const std::vector<llama_pos> & positions, uint32_t n_kv, bool eligible) {
     const auto hi = std::numeric_limits<llama_pos>::max();
     const std::vector<llama_pos> queries{std::numeric_limits<llama_pos>::min(), -1, 0, 1, 2,
@@ -58,9 +69,16 @@ static void check(const std::vector<llama_pos> & positions, uint32_t n_kv, bool 
     for (const int32_t extent : {0, 1, 3, 1024, int32_t(hi)}) {
         const auto got = candidate(cells, n_kv, queries, extent);
         require(bool(got) == eligible);
-        if (eligible) {
+        if (n_kv > 0 && n_kv <= cells.size()) {
             const auto want = reference(cells, n_kv, queries, extent);
-            require(std::equal(want.begin(), want.end(), got.get()));
+            check_axes(cells, n_kv, queries, extent, want);
+            if (eligible) {
+                require(std::equal(want.begin(), want.end(), got.get()));
+            }
+        } else {
+            int32_t axes = 42;
+            require(!llama_relative_pos_pack(&axes, cells, n_kv, queries.data(), queries.size()));
+            require(axes == 42);
         }
     }
 }
@@ -72,6 +90,7 @@ static void bench(uint32_t n_kv) {
     llama_kv_cells cells;
     set_positions(cells, positions);
     const auto want = reference(cells, n_kv, queries, 1024);
+    check_axes(cells, n_kv, queries, 1024, want);
     using clock = std::chrono::steady_clock;
     std::vector<double> stock, prefix;
     for (bool fast : {false, true, true, false}) {
@@ -106,10 +125,16 @@ int main(int argc, char ** argv) {
     check({-1, 0, 1, 2}, 4, false);
     check({3, 4, 0, 1}, 4, false);
     check({10, 11, 11, 12}, 4, false);
+    check({hi, 1034, 1024, 1, -1, 0, hi - 1024, 1033}, 8, false);
     check({hi - 2, hi - 1, hi, -1}, 4, true);
     check({0, 1, 2, 5}, 3, true);
     check({0, 1}, 0, false);
     check({0, 1}, 3, false);
+    llama_kv_cells cells;
+    set_positions(cells, {0});
+    int32_t axes = 42;
+    require(!llama_relative_pos_pack(&axes, cells, 1, nullptr, 0));
+    require(axes == 42);
     std::puts("Relative-position matrices and layout checks passed.");
     if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
         bench(65536);

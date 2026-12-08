@@ -5,6 +5,25 @@
 #include <algorithm>
 #include <cstdint>
 
+inline constexpr int32_t llama_relative_pos_empty = -1;
+
+inline bool llama_relative_pos_pack(int32_t * axes, const llama_kv_cells & cells, uint32_t n_kv,
+        const llama_pos * queries, uint32_t n_queries) {
+    if (n_kv == 0 || n_kv > cells.size() || n_queries == 0) {
+        return false;
+    }
+    for (uint32_t j = 0; j < n_kv; ++j) {
+        axes[j] = cells.is_empty(j) ? llama_relative_pos_empty : cells.pos_get(j);
+    }
+    std::copy_n(queries, n_queries, axes + n_kv);
+    return true;
+}
+
+inline uint32_t llama_relative_pos_bin(int32_t query, int32_t key, uint32_t extent) {
+    // The signed comparison excludes future keys before the unsigned subtraction.
+    return key == llama_relative_pos_empty || query < key ? extent : std::min(uint32_t(query) - uint32_t(key), extent);
+}
+
 struct llama_relative_pos_prefix {
     int64_t first = 0;
     int64_t count = 0;
