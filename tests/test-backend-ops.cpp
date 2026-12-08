@@ -1616,6 +1616,13 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            if (t1->op == GGML_OP_GATED_DELTA_NET && std::getenv("GGML_TEST_TRACE_GDN_NMSE")) {
+                const size_t n_out = ggml_nelements(t1->src[2]);
+                GGML_ASSERT(n_out < f1.size());
+                printf("GDN NMSE output=%.3e state=%.3e aggregate=%.3e ",
+                    nmse(f1.data(), f2.data(), n_out),
+                    nmse(f1.data() + n_out, f2.data() + n_out, f1.size() - n_out), err);
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
@@ -15877,6 +15884,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    for (int T : {896, 1024}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2, false, false, false, false, false, false, -0.125f));
+        for (bool keep : {false, true}) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, T, 1, 2, false, 4, keep));
+        }
+    }
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));

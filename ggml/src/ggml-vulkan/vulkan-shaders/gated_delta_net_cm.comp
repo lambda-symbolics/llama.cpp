@@ -3,7 +3,9 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#ifndef GDN_FP16
 #extension GL_EXT_bfloat16 : require
+#endif
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -13,8 +15,11 @@
 
 // Chunked gated-delta-net prefill (non-KDA, S_v == D == 128, K == 1), port of CUDA PR 29353.
 // State in register tiles, mirrored ([D x V]) for the projections.
-// bf16 hi/lo 3x products for ~fp32 accuracy.
+#ifdef GDN_FP16
+#define OPD float16_t
+#else
 #define OPD bfloat16_t
+#endif
 
 #define C  16          // chunk size (tokens per step)
 #define D  128         // head dim / value dim
@@ -78,7 +83,24 @@ shared float sh_prefix[C], sh_beta[C], sh_ep[C], sh_carry[C];
 #define COL  gl_CooperativeMatrixLayoutColumnMajor
 
 
-// 3x bf16 product accumulated into acc (hi/lo split for ~fp32 accuracy).
+#ifdef GDN_FP16
+// Keep the low parts out of the half subnormal range before WMMA.
+const float LO_SCALE = 1024.0;
+const float LO_INV = 1.0 / LO_SCALE;
+#define PRODUCT(acc, ah, al, bh, bl) { \
+    coopmat<float, SG, TM, TN, MACC> cross_ = coopmat<float, SG, TM, TN, MACC>(0.0); \
+    cross_ = coopMatMulAdd(al, bh, cross_); \
+    cross_ = coopMatMulAdd(ah, bl, cross_); \
+    acc += cross_ * LO_INV; \
+    acc = coopMatMulAdd(ah, bh, acc); \
+}
+
+void split(const float x, out OPD h, out OPD l) {
+    h = abs(x) < (1.0 / 16384.0) ? OPD(0.0) : OPD(x);
+    l = OPD((x - float(h)) * LO_SCALE);
+}
+#else
+const float LO_INV = 1.0;
 #define PRODUCT(acc, ah, al, bh, bl) \
     acc = coopMatMulAdd(al, bh, acc); \
     acc = coopMatMulAdd(ah, bl, acc); \
@@ -88,6 +110,7 @@ void split(const float x, out OPD h, out OPD l) {
     h = OPD(x);
     l = OPD(x - float(h));
 }
+#endif
 
 #ifdef BF16ACC
 // split through a bf16 accumulator
@@ -456,7 +479,7 @@ void main() {
         }
         // delta2 = solved * carry -> sh_dh/dl (all threads)
         for (uint i = tid; i < C * V; i += WGS) {
-            const float sv = float(sh_soh[i]) + float(sh_sol[i]);
+            const float sv = float(sh_soh[i]) + float(sh_sol[i]) * LO_INV;
             split(sv * sh_carry[i / V], sh_dh[i], sh_dl[i]);
         }
         barrier();

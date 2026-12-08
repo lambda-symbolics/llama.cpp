@@ -4487,7 +4487,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
         }
 #endif
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
         // shader needs >= 16 lanes and 16 subgroups per WG; prefer wave64
         auto gdn_sg_ok = [&](uint32_t sg) {
             const bool reachable = device->subgroup_size_control ? device->subgroup_min_size <= sg && sg <= device->subgroup_max_size
@@ -4496,6 +4496,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                    16u * sg <= device->properties.limits.maxComputeWorkGroupSize[0];
         };
         const uint32_t gdn_sg = gdn_sg_ok(64) ? 64u : device->subgroup_size;
+#if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
         if (gdn_chunked && !device->coopmat2 && device->coopmat_support && device->coopmat_bf16_support && device->coopmat_m1_per_element_ops &&
             gdn_sg >= 16 && gdn_sg_ok(gdn_sg)) {
             const bool bf16acc = device->coopmat_bf16_acc_support;
@@ -4529,6 +4530,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
 #undef GDN_CM1_SHADER
+        }
+#endif
+        if (gdn_chunked && !device->coopmat2 && device->architecture == AMD_RDNA3 && device->coopmat_support &&
+            device->coopmat_support_16x16x16_f32acc && device->coopmat_m1_per_element_ops && gdn_sg >= 16 && gdn_sg_ok(gdn_sg) &&
+            getenv("GGML_VK_TRY_GSQ_GDN_FP16") != nullptr) {
+            const std::vector<uint32_t> spec = { 16u * gdn_sg };
+            if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(32u, false)) {
+                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16_v32[0],
+                    "gated_delta_net_f32_cm1_f16_v32", gated_delta_net_f32_cm1_f16_v32_len, gated_delta_net_f32_cm1_f16_v32_data,
+                    "main", 7, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, spec, 1, true, true, gdn_sg);
+            }
+            if (device->coopmat_m1_reductions && gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(32u, false, true)) {
+                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_f16_v32[1],
+                    "gated_delta_net_f32_cm1_f16_v32_rep", gated_delta_net_f32_cm1_f16_v32_rep_len, gated_delta_net_f32_cm1_f16_v32_rep_data,
+                    "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, spec, 1, true, true, gdn_sg);
+            }
         }
 #endif
         GGML_UNUSED(gdn_chunked);
@@ -12410,15 +12427,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     // RDNA3: the scan is faster below ~4k tokens
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
-    const bool use_cm = (cm || cm_v32 || cm_v128) &&
-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
-
+    const vk_pipeline & f16_v32 = ctx->device->pipeline_gated_delta_net_cm_f16_v32[replay];
+    const bool chunkable = src_g->ne[0] == 1 && S_v == 128 && src_q->ne[0] == 128 && K == 1 && !keep;
+    const bool use_f16 = f16_v32 && chunkable && n_seqs == 1 && H == 32 && src_q->ne[1] == 16 &&
+        (n_tokens == 896 || n_tokens == 1024);
+    const bool use_cm = use_f16 || ((cm || cm_v32 || cm_v128) && chunkable && n_tokens >= cm_min_tokens);
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
     const bool have_v64 = cm != nullptr;
-    bool use_v32  = use_cm && !use_cm2 && !have_v64 && cm_v32 != nullptr;
-    bool use_v128 = use_cm && !use_cm2 && !have_v64 && !use_v32;
+    bool use_v32  = use_cm && !use_f16 && !use_cm2 && !have_v64 && cm_v32 != nullptr;
+    bool use_v128 = use_cm && !use_f16 && !use_cm2 && !have_v64 && !use_v32;
     const uint32_t nsm = ctx->device->shader_core_count;
-    if (use_cm && !use_cm2 && have_v64 && nsm != 0) {
+    if (use_cm && !use_f16 && !use_cm2 && have_v64 && nsm != 0) {
         const uint32_t wg64 = 2u * H * n_seqs;
         // V=32 only pays off while V=64 leaves at least half the cores idle
         use_v32 = cm_v32 != nullptr && 2u * wg64 <= nsm;
@@ -12432,14 +12451,23 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         }
     }
 
-    const uint32_t cm_V = use_cm2 ? GGML_VK_GDN_CM2_V : (use_v128 ? 128u : (use_v32 ? 32u : GGML_VK_GDN_CM_V));
+    const uint32_t cm_V = use_cm2 ? GGML_VK_GDN_CM2_V : (use_v128 ? 128u : (use_v32 || use_f16 ? 32u : GGML_VK_GDN_CM_V));
 
-    vk_pipeline pipeline = use_v128
+    vk_pipeline pipeline = use_f16 ? f16_v32 : use_v128
         ? cm_v128
         : use_v32 ? cm_v32
         : (use_cm ? cm
                    : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
     GGML_ASSERT(pipeline != nullptr);
+
+    if (rdna3 && (n_tokens == 896 || n_tokens == 1024) && getenv("GGML_VK_TRACE_GSQ_GDN_CM1") != nullptr) {
+        static std::once_flag trace[2][2][2];
+        std::call_once(trace[n_tokens == 1024][replay][keep], [&]() {
+            std::cerr << "ggml_vulkan: GSQ GDN pipeline=" << pipeline->name << " tokens=" << n_tokens
+                      << " heads=" << H << " q_heads=" << src_q->ne[1] << " seqs=" << n_seqs
+                      << " slots=" << K << " replay=" << replay << " keep=" << keep << std::endl;
+        });
+    }
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 

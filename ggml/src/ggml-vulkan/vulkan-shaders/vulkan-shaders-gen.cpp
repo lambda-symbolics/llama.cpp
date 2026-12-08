@@ -1191,6 +1191,16 @@ void process_shaders() {
         }
     }
 #endif
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
+    for (bool replay : {false, true}) {
+        auto defines = merge_maps(base_dict, {{"GDN_FP16", "1"}, {"V", "32"}});
+        if (replay) {
+            defines["GDN_REPLAY"] = "1";
+        }
+        string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", defines, true, true, false, false,
+                      replay ? "_f16_v32_rep" : "_f16_v32");
+    }
+#endif
 
     string_to_spv("opt_step_adamw_f32", "opt_step_adamw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
