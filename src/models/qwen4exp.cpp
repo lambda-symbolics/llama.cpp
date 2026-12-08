@@ -1066,8 +1066,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     static const bool try_compact_qsa = std::getenv("LLAMA_TRY_COMPACT_QSA") != nullptr;
-    const bool compact = try_compact_qsa && qsa && cparams.flash_attn && cparams.fused_top_k_mask &&
-        n_tokens >= 64 && n_tokens <= 1024 && ubatch.n_seqs_unq == 1 && n_embd_head == 256 &&
+    static const bool try_compact_qsa_decode = std::getenv("LLAMA_TRY_COMPACT_QSA_DECODE") != nullptr;
+    const bool compact_width = n_tokens == 1 ? try_compact_qsa_decode :
+                               try_compact_qsa && n_tokens >= 64 && n_tokens <= 1024;
+    const bool compact = compact_width && qsa && cparams.flash_attn && cparams.fused_top_k_mask &&
+          ubatch.n_seqs_unq == 1 && n_embd_head == 256 &&
         n_head == 8*n_head_kv && n_head_kv >= 1 && n_head_kv <= 4 &&
         inp_kpool->kpool == 4 && inp_kpool->n_kv >= 4*inp_kpool->n_sel && inp_kpool->n_kv <= 176128 &&
         inp->mctx->type_k() == GGML_TYPE_Q8_0 && inp->mctx->type_v() == GGML_TYPE_Q8_0 &&
