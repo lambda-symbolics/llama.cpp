@@ -1,0 +1,88 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+const uint threads = 64;
+const uint max_slots = 2051;
+const uint invalid = 0xffffffffu;
+
+layout(binding = 0, std430) readonly buffer Input { uint rows[]; };
+layout(binding = 1, std430) writeonly buffer Output { uint pairs[]; };
+layout(push_constant) uniform Params {
+    uint queries;
+    uint slots;
+    uint dedup;
+} p;
+
+shared uint ordered[2 * max_slots];
+shared uint counts[threads];
+
+uint bound(uint base, uint size, uint cell, bool upper) {
+    uint lo = 0;
+    uint hi = size;
+    while (lo < hi) {
+        uint mid = lo + (hi - lo) / 2;
+        uint key = rows[base + mid];
+        if (key < cell || (upper && key == cell)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint q = 2 * gl_WorkGroupID.x;
+    const uint a = q * p.slots;
+    const uint b = a + p.slots;
+    const uint na = bound(a, p.slots, invalid, false);
+    const uint nb = q + 1 < p.queries ? bound(b, p.slots, invalid, false) : 0;
+    const uint total = na + nb;
+    const uint out_base = gl_WorkGroupID.x * (2 * p.slots + 1);
+
+    // Match the sorted inputs and place the left copy first on ties.
+    for (uint i = lane; i < na; i += threads) {
+        uint cell = rows[a + i];
+        uint j = bound(b, nb, cell, false);
+        uint mask = p.dedup != 0 && j < nb && rows[b + j] == cell ? 3 : 1;
+        ordered[i + j] = (cell << 2) | mask;
+    }
+    for (uint i = lane; i < nb; i += threads) {
+        uint cell = rows[b + i];
+        uint j = bound(a, na, cell, true);
+        bool duplicate = p.dedup != 0 && j > 0 && rows[a + j - 1] == cell;
+        ordered[i + j] = duplicate ? invalid : (cell << 2) | 2;
+    }
+    barrier();
+
+    const uint span = (total + threads - 1) / threads;
+    const uint first = min(total, lane * span);
+    const uint last = min(total, first + span);
+    uint count = 0;
+    for (uint i = first; i < last; ++i) {
+        count += ordered[i] != invalid ? 1 : 0;
+    }
+    counts[lane] = count;
+    barrier();
+    for (uint step = 1; step < threads; step *= 2) {
+        uint add = lane >= step ? counts[lane - step] : 0;
+        barrier();
+        counts[lane] += add;
+        barrier();
+    }
+    uint slot = counts[lane] - count;
+    for (uint i = first; i < last; ++i) {
+        if (ordered[i] != invalid) {
+            pairs[out_base + 1 + slot++] = ordered[i];
+        }
+    }
+    const uint size = counts[threads - 1];
+    if (lane == 0) {
+        pairs[out_base] = size;
+    }
+    for (uint i = size + lane; i < 2 * p.slots; i += threads) {
+        pairs[out_base + 1 + i] = invalid;
+    }
+}
