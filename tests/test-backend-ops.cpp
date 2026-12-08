@@ -6172,6 +6172,26 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+struct test_gated_delta_net_continue : public test_gated_delta_net {
+    explicit test_gated_delta_net_continue(int64_t n_tokens)
+        : test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tokens, 1, 2, false, false, false, false, false, false, -0.125f) {}
+
+    std::string vars() override { return test_gated_delta_net::vars() + ",continue=1"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * prefill = test_gated_delta_net::build_graph(ctx);
+        const ggml_tensor * initial = prefill->src[5];
+        ggml_tensor * state = ggml_view_4d(ctx, prefill, initial->ne[0], initial->ne[1], initial->ne[2], initial->ne[3],
+                initial->nb[1], initial->nb[2], initial->nb[3], ggml_nbytes(prefill->src[2]));
+        auto first_token = [&](int i) {
+            ggml_tensor * t = prefill->src[i];
+            return ggml_view_4d(ctx, t, t->ne[0], t->ne[1], 1, 1, t->nb[1], t->nb[2], t->nb[3], 0);
+        };
+        return ggml_gated_delta_net_ext(ctx, first_token(0), first_token(1), first_token(2),
+                first_token(3), first_token(4), state, nullptr, nullptr, nullptr, nullptr, false);
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -15884,9 +15904,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 895, 1, 2));
     for (int T : {896, 1024}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2, false, false, false, false, false, false, -0.125f));
+        test_cases.emplace_back(new test_gated_delta_net_continue(T));
         for (bool keep : {false, true}) {
             test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, T, 1, 2, false, 4, keep));
         }
@@ -16790,6 +16813,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1, 1, false, true));
     // GDN model shapes: 35B (v_repeat=2), 27B (v_repeat=3), batch sweep
+    for (int T : {896, 1024}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
+        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, T, 1, 2, false, 4, false));
+    }
     for (int T : { 2048, 4096, 8192, 16384, 32768 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 2));
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, T, 1, 3));
