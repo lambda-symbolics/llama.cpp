@@ -227,17 +227,17 @@ void faStageBias(const uint32_t jblk) {
     const uint32_t col = gl_LocalInvocationIndex % Bc;
     const uint32_t r0 = gl_LocalInvocationIndex / Bc;
     const uint32_t kv_col = jblk * Bc + col;
-    int32_t bins[BIAS_ROWS];
+    uint32_t bins[BIAS_ROWS];
     uint32_t boff[BIAS_ROWS];
     bool ok[BIAS_ROWS];
     [[unroll]] for (uint32_t k = 0; k < BIAS_ROWS; ++k) {
         uint32_t bq, bh;
         ok[k] = (!KV_bounds_check || kv_col < KV) && fa_bias_row(r0 + k * BIAS_ROW_STEP, bq, bh);
         boff[k] = (bq * p.neq2 + bh) * BiasBins;
-        bins[k] = ok[k] ? data_bias_idx[bq * p.KV + kv_col] : 0;
+        bins[k] = ok[k] ? fa_bias_bin(bq, kv_col) : 0u;
     }
     [[unroll]] for (uint32_t k = 0; k < BIAS_ROWS; ++k) {
-        bias_sh[(r0 + k * BIAS_ROW_STEP) * Bc + col] = ok[k] ? ACC_TYPE(data_bias_table[boff[k] + uint32_t(bins[k])]) : ACC_TYPE(0);
+        bias_sh[(r0 + k * BIAS_ROW_STEP) * Bc + col] = ok[k] ? ACC_TYPE(data_bias_table[boff[k] + bins[k]]) : ACC_TYPE(0);
     }
 }
 #endif

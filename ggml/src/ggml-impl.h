@@ -122,12 +122,17 @@ static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
     return a->src[6] != NULL;
 }
 
+enum { GGML_FA_BIAS_POS_PARAM = 5 };
+
+static inline bool ggml_flash_attn_ext_bias_has_positions(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_has_bias(a) && a->op_params[GGML_FA_BIAS_POS_PARAM] != 0;
+}
 static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
     if (!ggml_flash_attn_ext_has_bias(a)) {
         return false;
     }
 
-    return a->src[7] != NULL;
+    return a->src[7] != NULL && !ggml_flash_attn_ext_bias_has_positions(a);
 }
 
 static inline float ggml_compute_softplus_f32(float input) {

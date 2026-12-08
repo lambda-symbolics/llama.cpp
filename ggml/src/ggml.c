@@ -5645,6 +5645,7 @@ void ggml_flash_attn_ext_set_n_kv_max(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(n_kv_max >= 0);
 
+    GGML_ASSERT(n_kv_max == 0 || !ggml_flash_attn_ext_bias_has_positions(a));
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
@@ -5727,6 +5728,11 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
+    if (ggml_flash_attn_ext_bias_has_positions(a)) {
+        return !rows && q->ne[3] == 1 && a->op_params[4] == 0 &&
+            ggml_is_vector(bias_idxs) && bias->ne[0] <= INT32_MAX &&
+            q->ne[1] <= INT64_MAX - mask->ne[0] && bias_idxs->ne[0] == mask->ne[0] + q->ne[1];
+    }
     if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
@@ -5740,9 +5746,20 @@ void ggml_flash_attn_ext_set_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     a->src[6] = bias;
     a->src[7] = bias_idxs;
+    a->op_params[GGML_FA_BIAS_POS_PARAM] = 0;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
 }
 
+void ggml_flash_attn_ext_set_bias_positions(
+        struct ggml_tensor * a,
+        struct ggml_tensor * bias,
+        struct ggml_tensor * positions) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && bias && positions);
+    a->src[6] = bias;
+    a->src[7] = positions;
+    a->op_params[GGML_FA_BIAS_POS_PARAM] = 1;
+    GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
 // deprecated
 void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * a,

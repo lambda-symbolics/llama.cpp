@@ -37,6 +37,7 @@ const bool FLIP_DIRECT     = (Flags & 128) != 0;
 const bool USE_BIAS        = BiasBins != 0;
 const bool USE_KV_ROWS     = (Flags & 512) != 0;
 const bool USE_QUERY_ROWS  = (Flags & 1024) != 0;
+const bool BIAS_POSITIONS  = (Flags & 2048) != 0;
 const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
@@ -302,8 +303,18 @@ bool fa_bias_row(const in uint32_t r, out uint32_t query, out uint32_t head) {
     return i * Br + r < N;
 }
 
+uint32_t fa_bias_bin(const uint32_t query, const uint32_t kv_col) {
+    if (BIAS_POSITIONS) {
+        const int32_t key_pos = data_bias_idx[kv_col];
+        const int32_t query_pos = data_bias_idx[p.KV + query];
+        const uint32_t far = BiasBins - 1;
+        return key_pos == -1 || query_pos < key_pos ? far : min(uint32_t(query_pos) - uint32_t(key_pos), far);
+    }
+    return uint32_t(data_bias_idx[query * p.KV + kv_col]);
+}
+
 float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t kv_col) {
-    const uint32_t bin = uint32_t(data_bias_idx[query * p.KV + kv_col]);
+    const uint32_t bin = fa_bias_bin(query, kv_col);
     return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
 }
 

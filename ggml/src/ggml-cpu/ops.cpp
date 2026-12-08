@@ -9097,7 +9097,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // bias rows of this query and head, queries of all streams are flattened
         const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
-        const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
+        const auto * positions = ggml_flash_attn_ext_bias_has_positions(dst) ? (const int32_t *) bias_idxs->data : nullptr;
+        const int32_t query_pos = positions ? positions[nek1 + iq1] : 0;
+        const int32_t * bins = bias_idxs && !positions ?
+            (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
         // online softmax / attention
         // loop over n_kv and n_head_kv
@@ -9106,8 +9109,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
-                GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
-                mv += bias_row[bins[ic]];
+                int64_t bin;
+                if (positions) {
+                    const int32_t key_pos = positions[ic];
+                    const int64_t distance = int64_t(query_pos) - key_pos;
+                    bin = key_pos == -1 || distance < 0 ? n_bins - 1 : std::min(distance, n_bins - 1);
+                } else {
+                    bin = bins[ic];
+                }
+                GGML_ASSERT(bin >= 0 && bin < n_bins);
+                mv += bias_row[bin];
             }
             mv *= slope;
             if (mv == -INFINITY) {
@@ -9731,7 +9742,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst) ||
+            ggml_flash_attn_ext_bias_has_positions(dst));
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:

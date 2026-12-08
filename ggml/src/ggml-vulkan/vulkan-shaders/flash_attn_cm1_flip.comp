@@ -316,11 +316,11 @@ void main() {
         {
             uint32_t bq, bh;
             if (USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh)) {
-                const uint32_t ioff = bq * p.KV + j * Bc + lc * FL_CPL;
+                const uint32_t kv_col = j * Bc + lc * FL_CPL;
                 const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
                 uint32_t bin[FL_CPL];
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    bin[k] = uint32_t(data_bias_idx[ioff + k]);
+                    bin[k] = fa_bias_bin(bq, kv_col + k);
                 }
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     bv[k] = data_bias_table[toff + bin[k]];

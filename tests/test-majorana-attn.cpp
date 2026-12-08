@@ -29,7 +29,7 @@ struct test_case {
 struct inputs {
     std::vector<float> q, bias, sinks;
     std::vector<ggml_fp16_t> mask;
-    std::vector<int32_t> indices;
+    std::vector<int32_t> indices, positions;
     std::vector<uint8_t> k, v;
 
     explicit inputs(test_case c) {
@@ -59,20 +59,32 @@ struct inputs {
 
         mask.resize(size_t(c.kv) * c.queries);
         indices.resize(mask.size());
+        positions.resize(size_t(c.kv) + c.queries);
+        for (int col = 0; col < c.kv; ++col) {
+            positions[col] = col < c.kv - c.padding ? col : -1;
+        }
+        if (c.edge) {
+            positions[4] = std::numeric_limits<int32_t>::max();
+            positions[6] = -1;
+        }
         const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int t = 0; t < c.queries; ++t) {
             const int pos = c.kv - c.padding - c.queries + t;
+            const int32_t query_pos = c.edge && t == 1 ? std::numeric_limits<int32_t>::min() : pos;
+            positions[c.kv + t] = query_pos;
             for (int col = 0; col < c.kv; ++col) {
                 const size_t i = size_t(t) * c.kv + col;
                 const bool hidden = col > pos || (c.edge && (t == 0 || (col + t) % 17 == 0));
                 mask[i] = hidden ? masked : ggml_fp32_to_fp16(0.0f);
-                indices[i] = col <= pos ? std::min(pos - col, bins - 1) : bins - 1;
+                const int32_t key_pos = positions[col];
+                const int64_t distance = int64_t(query_pos) - key_pos;
+                indices[i] = key_pos == -1 || distance < 0 || distance >= bins - 1 ? bins - 1 : int32_t(distance);
             }
         }
     }
 };
 
-std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, int repeats) {
+std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, int repeats, bool use_positions = false) {
     auto * ctx = ggml_init({1024 * 1024, nullptr, true});
     GGML_ASSERT(ctx);
     auto * q_storage = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, heads, c.queries);
@@ -83,11 +95,16 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     auto * v = ggml_permute(ctx, v_storage, 0, 2, 1, 3);
     auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c.kv, c.queries);
     auto * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, heads, c.queries);
-    auto * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.kv, c.queries);
+    auto * indices = use_positions ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.kv + c.queries) :
+        ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.kv, c.queries);
     auto * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads);
     auto * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(width)), 0.0f, 0.0f);
     ggml_flash_attn_ext_set_sinks(out, sinks);
-    ggml_flash_attn_ext_set_bias(out, bias, indices);
+    if (use_positions) {
+        ggml_flash_attn_ext_set_bias_positions(out, bias, indices);
+    } else {
+        ggml_flash_attn_ext_set_bias(out, bias, indices);
+    }
     GGML_ASSERT(ggml_prec_set_acc(out, c.prec));
     GGML_ASSERT(ggml_backend_supports_op(backend, out));
     auto * graph = ggml_new_graph(ctx);
@@ -99,7 +116,7 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     ggml_backend_tensor_set(v_storage, in.v.data(), 0, ggml_nbytes(v_storage));
     ggml_backend_tensor_set(mask, in.mask.data(), 0, ggml_nbytes(mask));
     ggml_backend_tensor_set(bias, in.bias.data(), 0, ggml_nbytes(bias));
-    ggml_backend_tensor_set(indices, in.indices.data(), 0, ggml_nbytes(indices));
+    ggml_backend_tensor_set(indices, use_positions ? in.positions.data() : in.indices.data(), 0, ggml_nbytes(indices));
     ggml_backend_tensor_set(sinks, in.sinks.data(), 0, ggml_nbytes(sinks));
 
     using clock = std::chrono::steady_clock;
@@ -114,8 +131,8 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     }
     if (!timings.empty()) {
         std::sort(timings.begin(), timings.end());
-        std::printf("KV=%d queries=%d graph median %.6f ms over %zu samples\n",
-                    c.kv, c.queries, timings[timings.size() / 2], timings.size());
+        std::printf("KV=%d queries=%d positions=%d graph median %.6f ms over %zu samples\n",
+                    c.kv, c.queries, use_positions, timings[timings.size() / 2], timings.size());
     }
     std::vector<float> output(ggml_nelements(out));
     ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
@@ -124,11 +141,17 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     return output;
 }
 
-void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c) {
+void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c, bool check_positions) {
     inputs in(c);
     const auto actual = run(backend, c, in, 0);
     c.prec = GGML_PREC_F32;
     const auto expected = run(cpu, c, in, 0);
+    if (check_positions) {
+        const auto packed = run(backend, c, in, 0, true);
+        const auto packed_cpu = run(cpu, c, in, 0, true);
+        GGML_ASSERT(std::memcmp(actual.data(), packed.data(), actual.size() * sizeof(float)) == 0);
+        GGML_ASSERT(std::memcmp(expected.data(), packed_cpu.data(), expected.size() * sizeof(float)) == 0);
+    }
     double sum_err = 0.0, sum_ref = 0.0;
     float max_err = 0.0f;
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -149,24 +172,31 @@ void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c) {
 int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 2 || argc == 3);
     ggml_backend_load_all();
-    auto backend = ggml_backend_init_by_name(argv[1], nullptr);
-    GGML_ASSERT(backend && !ggml_backend_is_cpu(backend));
-    if (argc == 3 && std::strcmp(argv[2], "time") == 0) {
+    const bool cpu_only = std::strcmp(argv[1], "cpu") == 0;
+    auto backend = cpu_only ? ggml_backend_cpu_init() : ggml_backend_init_by_name(argv[1], nullptr);
+    GGML_ASSERT(backend);
+    if (cpu_only) {
+        ggml_backend_cpu_set_n_threads(backend, 6);
+    }
+    const bool time_positions = argc == 3 && std::strcmp(argv[2], "time-positions") == 0;
+    if (argc == 3 && (time_positions || std::strcmp(argv[2], "time") == 0)) {
         for (const int kv : {8192, 65536, 131072, 172288}) {
             const test_case c{kv, 256, 91, false, GGML_PREC_F32};
-            const auto output = run(backend, c, inputs(c), 7);
+            const auto output = run(backend, c, inputs(c), 7, time_positions);
             GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
         }
     } else {
-        GGML_ASSERT(argc == 2);
+        const bool check_positions = cpu_only || (argc == 3 && std::strcmp(argv[2], "positions") == 0);
+        GGML_ASSERT(argc == 2 || check_positions);
         auto cpu = ggml_backend_cpu_init();
         GGML_ASSERT(cpu);
         ggml_backend_cpu_set_n_threads(cpu, 6);
         for (const test_case c : {test_case{1280, 65, 17, true, GGML_PREC_F32},
+                                   test_case{1537, 1, 23, false, GGML_PREC_F32},
                                   test_case{1537, 33, 23, true, GGML_PREC_F32},
                                   test_case{2048, 67, 19, true, GGML_PREC_F32},
                                   test_case{4096, 256, 91, false, GGML_PREC_F32}}) {
-            compare(backend, cpu, c);
+            compare(backend, cpu, c, check_positions);
         }
         ggml_backend_free(cpu);
     }

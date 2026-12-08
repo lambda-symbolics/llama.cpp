@@ -2342,6 +2342,12 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Add indexed bias for one stream. The contiguous I32 vector contains the K positions followed by the Q positions.
+    // Use -1 for empty K cells. The last bias bin is used for empty, future and out-of-range keys.
+    GGML_API void ggml_flash_attn_ext_set_bias_positions(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * positions);
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 

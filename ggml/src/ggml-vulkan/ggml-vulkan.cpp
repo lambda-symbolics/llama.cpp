@@ -9576,6 +9576,7 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 }
 
 static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
+static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9602,10 +9603,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t nem2 = rows ? rows->ne[2] : mask ? mask->ne[2] : 0;
     const uint32_t nem3 = rows ? rows->ne[3] : mask ? mask->ne[3] : 0;
 
-    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
-    const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
-    const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
-    const uint32_t bias_bins = bias_indexed ? (uint32_t)bias->ne[0] : 0;
+    const bool bias_positions = ggml_flash_attn_ext_bias_has_positions(dst);
+    const bool bias_lookup = bias_positions || ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias      = bias_lookup ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_idxs = bias_lookup ? dst->src[7] : nullptr;
+    const uint32_t bias_bins = bias_lookup ? (uint32_t)bias->ne[0] : 0;
 
     const uint32_t HSK = nek0;
     const uint32_t HSV = nev0;
@@ -9659,7 +9661,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     auto vk_dev = ctx->device.get();
     const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
-    const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
+    const bool xe_fa_candidate = !bias_positions && xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                                  q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16 &&
                                  ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
@@ -9882,6 +9884,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr || query_rows, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok);
+    if (bias_positions) {
+        fa_pipeline_state.flags |= FA_FLAG_BIAS_POSITIONS;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -18118,7 +18123,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
+                const bool bias_lookup = ggml_flash_attn_ext_bias_is_indexed(op) || ggml_flash_attn_ext_bias_has_positions(op);
+                if (ggml_flash_attn_ext_has_bias(op) && !bias_lookup) {
                     return false;
                 }
                 if (op->src[1]->ne[1] == 0 || (op->src[5] && op->src[5]->ne[0] == 0)) {
@@ -18132,7 +18138,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if ((vk_tensor_offset(op) + op->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                     return false;
                 }
-                if (ggml_flash_attn_ext_bias_is_indexed(op) &&
+                if (bias_lookup &&
                     ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;
                 }
