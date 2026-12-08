@@ -9891,7 +9891,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const char * far_bias_flag = getenv("GGML_VK_TRY_MAJORANA_FAR_BIAS");
     const bool far_bias = far_bias_flag != nullptr && strcmp(far_bias_flag, "1") == 0 &&
                           stage_q4 && use_dequant_kv && bias_positions && aligned && gqa_ratio == 1 &&
-                          tuning_params.flip && tuning_params.flip_direct && tuning_params.block_cols == 32 &&
+                          tuning_params.flip && tuning_params.block_cols == 32 &&
                           ctx->device->subgroup_shuffle && tuning_params.subgroup_size >= 32;
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
@@ -10036,8 +10036,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     static const bool trace_stage_q4 = getenv("GGML_VK_TRACE_MAJORANA_STAGE_Q4") != nullptr;
     if (trace_stage_q4 && bias_bins == 1025 && HSK == 128 && HSV == 128 && qk_ratio == 3 && neq1 >= 64 && KV > 1280) {
-        fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d far_bias=%d\n",
-                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
+        fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d direct=%d far_bias=%d\n",
+                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, tuning_params.flip_direct, far_bias);
     }
 
     if (xe_fa_opt) {
