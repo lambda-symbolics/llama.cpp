@@ -10,6 +10,7 @@
 #include <fstream>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -42,6 +43,7 @@ struct fixture {
     uint32_t cells;
     uint32_t stride;
     std::vector<block> cache;
+    std::vector<block> packed;
     std::vector<uint32_t> reps;
     std::vector<ggml_fp16_t> mask;
     std::vector<float> expected;
@@ -49,7 +51,7 @@ struct fixture {
     std::array<float, heads> weights{0.125f, 0.25f, 0.375f, 0.5f};
 
     fixture(uint32_t n, bool shuffled) : keys(n), cells(4 * n + 4), stride(shuffled ? 9 : 8),
-            cache(cells * stride), reps(n), mask(n), expected(n) {
+            cache(cells * stride), packed(n * half_row), reps(n), mask(n), expected(n) {
         std::mt19937 rng(3928701);
         for (auto & b : cache) {
             b.scale = ggml_fp32_to_fp16(float(1 + rng() % 77) / 1024.0f);
@@ -71,6 +73,7 @@ struct fixture {
         reps.back() = cells - 1;
         mask.back() = 0xfc00;
         for (uint32_t i = 0; i < keys; ++i) {
+            std::copy_n(cache.data() + reps[i] * stride + half_row, half_row, packed.data() + i * half_row);
             if (mask[i] == 0xfc00) {
                 expected[i] = -INFINITY;
                 continue;
@@ -92,16 +95,17 @@ struct buffer {
     VkBuffer handle;
     VkDeviceMemory memory;
     VkDeviceSize size;
+    VkDeviceSize span;
     void * mapped;
 };
 struct stage {
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
     VkPipeline pipeline;
-    VkDescriptorSet set;
+    std::vector<VkDescriptorSet> sets;
 };
 
-void run(const fixture & f, const std::array<const char *, 3> & paths, bool timing) {
+void run(const fixture & f, const std::array<const char *, 3> & paths, uint32_t layers, bool timing) {
     auto app = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.apiVersion = VK_API_VERSION_1_3;
     auto ici = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
@@ -159,22 +163,28 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
 
-    enum { CACHE, REPS, QUERY, WEIGHTS, MASK, GATHERED, BASE, DIRECT, N_BUFFERS };
+    enum { CACHE, PACKED, REPS, QUERY, WEIGHTS, MASK, GATHERED, BASE, DIRECT, COMPACT, N_BUFFERS };
+    enum { GATHER, BT1, STRIDED_BT1, PACKED_BT1, N_STAGES };
+    const auto copies = [layers](uint32_t i) {
+        return i == CACHE || i == PACKED || i == DIRECT || i == COMPACT ? layers : 1;
+    };
     const size_t out_bytes = f.keys * sizeof(float);
     const size_t gathered_bytes = f.keys * dim * sizeof(float);
     std::array<buffer, N_BUFFERS> buffers{};
-    const std::array<size_t, N_BUFFERS> sizes{f.cache.size() * sizeof(block), f.keys * sizeof(uint32_t),
-        sizeof(f.query), sizeof(f.weights), f.keys * sizeof(ggml_fp16_t), gathered_bytes + 64,
-        out_bytes + 64, out_bytes + 64};
-    const std::array<const void *, 5> inputs{f.cache.data(), f.reps.data(), f.query.data(), f.weights.data(), f.mask.data()};
+    const std::array<size_t, N_BUFFERS> sizes{f.cache.size() * sizeof(block), f.packed.size() * sizeof(block),
+        f.keys * sizeof(uint32_t), sizeof(f.query), sizeof(f.weights), f.keys * sizeof(ggml_fp16_t),
+        gathered_bytes + 64, out_bytes + 64, out_bytes + 64, out_bytes + 64};
+    const std::array<const void *, 6> inputs{f.cache.data(), f.packed.data(), f.reps.data(), f.query.data(), f.weights.data(), f.mask.data()};
+    const VkDeviceSize align = props.limits.minStorageBufferOffsetAlignment;
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
     for (uint32_t i = 0; i < N_BUFFERS; ++i) {
         auto & b = buffers[i];
         b.size = sizes[i];
+        b.span = (b.size + align - 1) / align * align;
         GGML_ASSERT(b.size <= props.limits.maxStorageBufferRange);
         auto bci = info<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        bci.size = b.size;
+        bci.size = b.span * copies(i);
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         check(vkCreateBuffer(device, &bci, nullptr, &b.handle));
         VkMemoryRequirements req;
@@ -191,29 +201,31 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
         check(vkAllocateMemory(device, &mai, nullptr, &b.memory));
         check(vkBindBufferMemory(device, b.handle, b.memory, 0));
         check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
-        if (i < inputs.size()) {
-            std::memcpy(b.mapped, inputs[i], b.size);
-        } else {
-            std::memset(b.mapped, 0xcd, b.size);
+        for (uint32_t layer = 0; layer < copies(i); ++layer) {
+            auto * data = static_cast<uint8_t *>(b.mapped) + b.span * layer;
+            if (i < inputs.size()) {
+                std::memcpy(data, inputs[i], b.size);
+            } else {
+                std::memset(data, 0xcd, b.size);
+            }
         }
     }
 
-    std::array<stage, 3> stages{};
-    const VkDescriptorPoolSize descriptors{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14};
+    std::array<stage, N_STAGES> stages{};
+    const VkDescriptorPoolSize descriptors{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 + 11 * layers};
     auto dpci = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dpci.maxSets = stages.size();
+    dpci.maxSets = 2 + 2 * layers;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &descriptors;
     VkDescriptorPool pool;
     check(vkCreateDescriptorPool(device, &dpci, nullptr, &pool));
-    auto make = [&](uint32_t id, const std::vector<uint32_t> & bind, uint32_t push_size, const std::array<uint32_t, 2> * constants) {
+    auto make = [&](uint32_t id, const char * path, const std::vector<uint32_t> & bind, uint32_t push_size,
+                    const std::array<uint32_t, 2> * constants, uint32_t sets) {
         auto & s = stages[id];
+        s.sets.resize(sets);
         std::vector<VkDescriptorSetLayoutBinding> layout(bind.size());
-        std::vector<VkDescriptorBufferInfo> infos(bind.size());
-        std::vector<VkWriteDescriptorSet> writes(bind.size());
         for (uint32_t i = 0; i < bind.size(); ++i) {
             layout[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-            infos[i] = {buffers[bind[i]].handle, 0, buffers[bind[i]].size};
         }
         auto slci = info<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         slci.bindingCount = uint32_t(layout.size());
@@ -226,7 +238,7 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &range;
         check(vkCreatePipelineLayout(device, &plci, nullptr, &s.layout));
-        std::ifstream file(paths[id], std::ios::binary | std::ios::ate);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
         GGML_ASSERT(file && file.tellg() > 0 && size_t(file.tellg()) % 4 == 0);
         std::vector<uint32_t> code(size_t(file.tellg()) / 4);
         file.seekg(0);
@@ -247,20 +259,26 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
         pci.layout = s.layout;
         check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &s.pipeline));
         vkDestroyShaderModule(device, shader, nullptr);
-        auto dsai = info<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-        dsai.descriptorPool = pool;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &s.set_layout;
-        check(vkAllocateDescriptorSets(device, &dsai, &s.set));
-        for (uint32_t i = 0; i < bind.size(); ++i) {
-            writes[i] = info<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            writes[i].dstSet = s.set;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &infos[i];
+        std::vector<VkDescriptorBufferInfo> infos(bind.size());
+        std::vector<VkWriteDescriptorSet> writes(bind.size());
+        for (uint32_t layer = 0; layer < sets; ++layer) {
+            auto dsai = info<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+            dsai.descriptorPool = pool;
+            dsai.descriptorSetCount = 1;
+            dsai.pSetLayouts = &s.set_layout;
+            check(vkAllocateDescriptorSets(device, &dsai, &s.sets[layer]));
+            for (uint32_t i = 0; i < bind.size(); ++i) {
+                const auto & b = buffers[bind[i]];
+                infos[i] = {b.handle, b.span * (copies(bind[i]) == 1 ? 0 : layer), b.size};
+                writes[i] = info<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                writes[i].dstSet = s.sets[layer];
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo = &infos[i];
+            }
+            vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
         }
-        vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
     };
 
     const uint32_t n = f.keys;
@@ -274,13 +292,17 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
     const std::array<uint32_t, 16> direct_push{
         n, heads, 1, 1, dim, dim*heads, dim*heads, row_bytes, 0, heads, heads, n, n, n, n, half_row * sizeof(block)};
     const std::array<uint32_t, 2> f32_spec{GGML_TYPE_F32, 16}, q8_spec{GGML_TYPE_Q8_0, sizeof(block)};
-    make(0, {CACHE, REPS, GATHERED}, sizeof(gather_push), nullptr);
-    make(1, {QUERY, GATHERED, WEIGHTS, MASK, BASE}, sizeof(bt1_push), &f32_spec);
-    make(2, {QUERY, CACHE, WEIGHTS, MASK, DIRECT, REPS}, sizeof(direct_push), &q8_spec);
+    auto compact_push = bt1_push;
+    compact_push[7] = half_row * sizeof(block);
+    compact_push[8] = compact_push[7] * n;
+    make(GATHER, paths[0], {CACHE, REPS, GATHERED}, sizeof(gather_push), nullptr, 1);
+    make(BT1, paths[1], {QUERY, GATHERED, WEIGHTS, MASK, BASE}, sizeof(bt1_push), &f32_spec, 1);
+    make(STRIDED_BT1, paths[2], {QUERY, CACHE, WEIGHTS, MASK, DIRECT, REPS}, sizeof(direct_push), &q8_spec, layers);
+    make(PACKED_BT1, paths[1], {QUERY, PACKED, WEIGHTS, MASK, COMPACT}, sizeof(compact_push), &q8_spec, layers);
 
     auto qpci = info<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
     qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qpci.queryCount = 3;
+    qpci.queryCount = 2;
     VkQueryPool queries;
     check(vkCreateQueryPool(device, &qpci, nullptr, &queries));
     auto cpci = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -289,41 +311,46 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
     check(vkCreateCommandPool(device, &cpci, nullptr, &commands));
     auto cbai = info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
     cbai.commandPool = commands;
-    cbai.commandBufferCount = 2;
-    std::array<VkCommandBuffer, 2> cb;
+    std::array<VkCommandBuffer, 3> cb;
+    cbai.commandBufferCount = cb.size();
     check(vkAllocateCommandBuffers(device, &cbai, cb.data()));
-    for (uint32_t arm = 0; arm < 2; ++arm) {
+    for (uint32_t arm = 0; arm < cb.size(); ++arm) {
         const auto cmd = cb[arm];
         auto begin = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         check(vkBeginCommandBuffer(cmd, &begin));
-        vkCmdResetQueryPool(cmd, queries, 0, 3);
-        auto sync = [&](VkPipelineStageFlags src, VkPipelineStageFlags dst, VkAccessFlags read, VkAccessFlags write) {
+        vkCmdResetQueryPool(cmd, queries, 0, 2);
+        auto sync = [&](VkPipelineStageFlags src, VkPipelineStageFlags dst, VkAccessFlags src_access, VkAccessFlags dst_access) {
             auto barrier = info<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-            barrier.srcAccessMask = read;
-            barrier.dstAccessMask = write;
+            barrier.srcAccessMask = src_access;
+            barrier.dstAccessMask = dst_access;
             vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
         };
         const auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        const auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
         sync(VK_PIPELINE_STAGE_HOST_BIT, compute, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
-        auto dispatch = [&](uint32_t s, const auto & push, uint32_t x, uint32_t y) {
+        auto dispatch = [&](uint32_t s, uint32_t layer, const auto & push, uint32_t x, uint32_t y) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, stages[s].pipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, stages[s].layout, 0, 1, &stages[s].set, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, stages[s].layout, 0, 1, &stages[s].sets[layer], 0, nullptr);
             vkCmdPushConstants(cmd, stages[s].layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
             vkCmdDispatch(cmd, x, y, 1);
         };
-        const VkAccessFlags rw = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         if (arm == 0) {
-            dispatch(0, gather_push, 1, n);
-            sync(compute | transfer, compute | transfer, rw, rw);
-            vkCmdWriteTimestamp(cmd, compute, queries, 1);
-            dispatch(1, bt1_push, (n + 63) / 64, 1);
+            dispatch(GATHER, 0, gather_push, 1, n);
+            sync(compute, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            dispatch(BT1, 0, bt1_push, (n + 63) / 64, 1);
         } else {
-            dispatch(2, direct_push, (n + 63) / 64, 1);
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                if (layer != 0) {
+                    sync(compute, compute, 0, 0);
+                }
+                if (arm == 1) {
+                    dispatch(STRIDED_BT1, layer, direct_push, (n + 63) / 64, 1);
+                } else {
+                    dispatch(PACKED_BT1, layer, compact_push, (n + 63) / 64, 1);
+                }
+            }
         }
-        sync(compute | transfer, compute | transfer, rw, rw);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, arm == 0 ? 2 : 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
         sync(compute, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         check(vkEndCommandBuffer(cmd));
     }
@@ -338,41 +365,72 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
         si.pCommandBuffers = &cb[arm];
         check(vkQueueSubmit(queue, 1, &si, fence));
         check(vkWaitForFences(device, 1, &fence, VK_TRUE, 60'000'000'000ull));
-        std::array<uint64_t, 3> t{};
-        check(vkGetQueryPoolResults(device, queries, 0, arm == 0 ? 3 : 2, sizeof(t), t.data(), 8, VK_QUERY_RESULT_64_BIT));
-        return double((t[arm == 0 ? 2 : 1] - t[0]) & ticks_mask) * props.limits.timestampPeriod / 1000.0;
+        std::array<uint64_t, 2> t{};
+        check(vkGetQueryPoolResults(device, queries, 0, t.size(), sizeof(t), t.data(), 8, VK_QUERY_RESULT_64_BIT));
+        return double((t[1] - t[0]) & ticks_mask) * props.limits.timestampPeriod / 1000.0;
+    };
+    auto top = [&](const float * scores, uint32_t k) {
+        std::vector<uint32_t> indices(n);
+        std::iota(indices.begin(), indices.end(), 0);
+        std::partial_sort(indices.begin(), indices.begin() + k, indices.end(), [&](uint32_t a, uint32_t b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        indices.resize(k);
+        std::sort(indices.begin(), indices.end());
+        return indices;
     };
     auto verify = [&]() {
         const auto * a = static_cast<const float *>(buffers[BASE].mapped);
-        const auto * b = static_cast<const float *>(buffers[DIRECT].mapped);
+        const uint32_t k = std::min<uint32_t>(512, n / 2);
         double err2 = 0, norm2 = 0;
+        float max_err = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            GGML_ASSERT(std::memcmp(a+i, b+i, sizeof(float)) == 0);
-            if (std::isinf(f.expected[i])) {
-                GGML_ASSERT(a[i] == f.expected[i]);
+            if (f.mask[i] == 0xfc00) {
+                GGML_ASSERT(a[i] == -INFINITY);
             } else {
-                const double err = a[i] - f.expected[i];
-                err2 += err * err;
+                GGML_ASSERT(std::isfinite(a[i]));
+                const float err = a[i] - f.expected[i];
+                max_err = std::max(max_err, std::fabs(err));
+                err2 += double(err) * err;
                 norm2 += double(f.expected[i]) * f.expected[i];
             }
         }
         GGML_ASSERT(norm2 > 0 && err2 / norm2 < 1e-6);
-        for (uint32_t index : {BASE, DIRECT, GATHERED}) {
-            const auto & buf = buffers[index];
-            const auto * bytes = static_cast<const uint8_t *>(buf.mapped);
-            GGML_ASSERT(std::all_of(bytes + buf.size - 64, bytes + buf.size, [](uint8_t v) { return v == 0xcd; }));
+        const auto oracle = top(f.expected.data(), k);
+        const auto baseline = top(a, k);
+        const auto cutoff_index = *std::min_element(oracle.begin(), oracle.end(), [&](uint32_t x, uint32_t y) {
+            return f.expected[x] < f.expected[y];
+        });
+        uint32_t boundary_differences = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (std::binary_search(oracle.begin(), oracle.end(), i) != std::binary_search(baseline.begin(), baseline.end(), i)) {
+                GGML_ASSERT(std::fabs(f.expected[i] - f.expected[cutoff_index]) <= 2 * max_err);
+                ++boundary_differences;
+            }
         }
-        return err2 / norm2;
+        for (uint32_t index : {BASE, DIRECT, COMPACT, GATHERED}) {
+            const auto & buf = buffers[index];
+            for (uint32_t layer = 0; layer < copies(index); ++layer) {
+                const auto * bytes = static_cast<const uint8_t *>(buf.mapped) + layer * buf.span;
+                GGML_ASSERT(std::all_of(bytes + buf.size - 64, bytes + buf.size, [](uint8_t v) { return v == 0xcd; }));
+                if (index == DIRECT || index == COMPACT) {
+                    GGML_ASSERT(std::memcmp(a, bytes, out_bytes) == 0);
+                    GGML_ASSERT(top(reinterpret_cast<const float *>(bytes), k) == baseline);
+                }
+            }
+        }
+        return std::pair{err2 / norm2, boundary_differences};
     };
     submit(0);
     submit(1);
-    const double nmse = verify();
+    submit(2);
+    const auto [nmse, differences] = verify();
     if (timing) {
         std::array<std::vector<double>, 2> samples;
         for (uint32_t i = 0; i < 35; ++i) {
             for (uint32_t j = 0; j < 2; ++j) {
                 const uint32_t arm = (i + j) % 2;
-                const double us = submit(arm);
+                const double us = submit(arm + 1) / layers;
                 if (i >= 4) {
                     samples[arm].push_back(us);
                 }
@@ -382,10 +440,11 @@ void run(const fixture & f, const std::array<const char *, 3> & paths, bool timi
         for (auto & v : samples) {
             std::sort(v.begin(), v.end());
         }
-        std::printf("keys=%u stride_bytes=%u control_us=%.3f direct_us=%.3f samples=31\n", n, row_bytes,
-                samples[0][15], samples[1][15]);
+        std::printf("layers=%u keys=%u stride_bytes=%u plane_bytes=%zu strided_us=%.3f packed_us=%.3f samples=31\n",
+            layers, n, row_bytes, layers * f.packed.size() * sizeof(block), samples[0][15], samples[1][15]);
     }
-    std::printf("keys=%u stride_bytes=%u matched GPU scores and guards, CPU NMSE=%.3g\n", n, row_bytes, nmse);
+    std::printf("layers=%u keys=%u matched GPU scores, indices and guards, CPU NMSE=%.3g CPU boundary differences=%u\n",
+        layers, n, nmse, differences);
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, commands, nullptr);
     vkDestroyQueryPool(device, queries, nullptr);
@@ -412,7 +471,9 @@ int main(int argc, char ** argv) {
         return 2;
     }
     for (uint32_t n : {63, 64, 65, 43009}) {
-        run(fixture(n, true), {argv[1], argv[2], argv[3]}, false);
+        run(fixture(n, true), {argv[1], argv[2], argv[3]}, 1, false);
     }
-    run(fixture(43008, false), {argv[1], argv[2], argv[3]}, true);
+    const fixture full(43008, false);
+    run(full, {argv[1], argv[2], argv[3]}, 1, true);
+    run(full, {argv[1], argv[2], argv[3]}, 16, true);
 }

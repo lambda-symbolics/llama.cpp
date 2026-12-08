@@ -1,8 +1,14 @@
 # Read pooled indexer keys from the Q8_0 cache
 
-The standalone fixture compares two paths for one query token with four heads of width 128. The control runs the Vulkan Q8_0 `GET_ROWS` shader and then the BT1 scorer. The candidate runs the same scorer from representative cell IDs and reads the pooled Q8_0 blocks directly. Both paths stage the same keys in FP16 before scoring.
+The fixture compares three paths for one query token with four heads of width 128:
 
-The fixture checks every score against the control and checks the normalized mean square error against an independent FP32 score. It also checks the guard bytes after both outputs and the intermediate gather. The cases at 63, 64, 65 and 43,009 keys use shuffled representatives, repeated cells, a padded row stride and masked dummy cells. For timing at 43,008 keys, the fixture uses a 272-byte row stride and one representative every four cells. Both paths use the same device-local buffers. The control includes the compute barrier after `GET_ROWS`. Timings exclude allocation, host submission and readback.
+1. Gather from the strided Q8_0 cache into F32 and run the BT1 scorer.
+2. Run the BT1 scorer on the strided Q8_0 cache using representative cell IDs.
+3. Run the BT1 scorer on a contiguous copy of the same Q8_0 blocks in representative order.
+
+All three paths stage the keys in FP16. The fixture checks that the scores match bit for bit and that the top-k sets match. It also checks the guard bytes after the outputs and the gather. It compares all scores to an independent CPU calculation in FP32. If the CPU and GPU top-k sets differ, every differing index must fall within twice the maximum score error of the CPU cutoff.
+
+The cases at 63, 64, 65 and 43,009 keys use shuffled representatives, repeated cells, a padded row stride and masked dummy cells. For timing at 43,008 keys, the strided path uses a 272-byte row stride and one representative every four cells. The packed path uses a 136-byte row stride. The fixture alternates the order of the two Q8_0 paths and measures them for one layer and for 16 layers. The 16 layers use separate buffer ranges and the packed ranges alone contain 89.25 MiB. The timings are per layer and exclude allocation, packing, host submission and readback.
 
 Build from the checkout root against the `ggml-base` library of the pinned build. Set `GGML_LIB` to the directory that contains that library:
 
@@ -28,4 +34,4 @@ MESA_VK_DEVICE_SELECT='1002:747e!' \
   ./test-indexer-pooled-rows gather.spv bt1.spv direct.spv
 ```
 
-The fixture requires an exclusive GPU window and one visible RADV device with PCI ID `1002:747e`. A fixture gain is not a measurement of decode throughput in the model.
+Run the fixture in an exclusive GPU test window with one visible RADV device with PCI ID `1002:747e`. The fixture measures the scorer, not model decode throughput or the cost of maintaining the packed plane.
