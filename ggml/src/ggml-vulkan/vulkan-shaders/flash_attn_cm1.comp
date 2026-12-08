@@ -412,9 +412,14 @@ void main() {
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
+#ifdef FA_PAIRED_QUERY_ROWS
+        const bool reuse_rows = (Flags & (512 | 4096)) != 0;
+#else
+        const bool reuse_rows = USE_KV_ROWS;
+#endif
         uint32_t k_rows[(Bc * MatBr / 4 + WorkGroupSize - 1) / WorkGroupSize];
         bool k_act[k_rows.length()];
-        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
+        if (reuse_rows) {
             [[unroll]] for (uint32_t i = 0; i < k_rows.length(); ++i) {
                 const uint32_t row = (i * WorkGroupSize + tid) / (MatBr / 4);
                 k_act[i] = row < Bc && fa_kv_index(j * Bc + row, k_rows[i]);
@@ -437,9 +442,12 @@ void main() {
                     uint32_t row = (idx + tid) / (MatBr / 4);
                     if (idx + tid < Bc * MatBr / 4) {
                         FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
-                        uint32_t kcol = k_rows[idx / WorkGroupSize];
-                        bool kv_active = k_act[idx / WorkGroupSize];
-                        if (!USE_KV_ROWS) {
+                        uint32_t kcol;
+                        bool kv_active;
+                        if (reuse_rows) {
+                            kcol = k_rows[idx / WorkGroupSize];
+                            kv_active = k_act[idx / WorkGroupSize];
+                        } else {
                             kv_active = fa_kv_index(j * Bc + row, kcol);
                         }
                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
@@ -607,7 +615,7 @@ void main() {
 
         uint32_t v_rows_c[Bc * v_cols / WorkGroupSize];
         bool v_act[v_rows_c.length()];
-        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
+        if (reuse_rows) {
             [[unroll]] for (uint32_t i = 0; i < v_rows_c.length(); ++i) {
                 v_act[i] = fa_kv_index(j * Bc + (i * WorkGroupSize + tid) / v_cols, v_rows_c[i]);
             }
@@ -639,9 +647,12 @@ void main() {
                     const uint row = idx / v_cols;
                     const uint col = idx % v_cols;
 
-                    uint32_t v_row = v_rows_c[i];
-                    bool kv_active = v_act[i];
-                    if (!USE_KV_ROWS) {
+                    uint32_t v_row;
+                    bool kv_active;
+                    if (reuse_rows) {
+                        v_row = v_rows_c[i];
+                        kv_active = v_act[i];
+                    } else {
                         kv_active = fa_kv_index(j * Bc + row, v_row);
                     }
                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
