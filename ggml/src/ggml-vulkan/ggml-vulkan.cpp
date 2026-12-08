@@ -9577,6 +9577,7 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 
 static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
+static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9887,6 +9888,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (bias_positions) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_POSITIONS;
     }
+    static const char * far_bias_flag = getenv("GGML_VK_TRY_MAJORANA_FAR_BIAS");
+    const bool far_bias = far_bias_flag != nullptr && strcmp(far_bias_flag, "1") == 0 &&
+                          stage_q4 && use_dequant_kv && bias_positions && aligned && gqa_ratio == 1 &&
+                          tuning_params.flip && tuning_params.flip_direct && tuning_params.block_cols == 32 &&
+                          ctx->device->subgroup_shuffle && tuning_params.subgroup_size >= 32;
+    if (far_bias) {
+        fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10027,8 +10036,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     static const bool trace_stage_q4 = getenv("GGML_VK_TRACE_MAJORANA_STAGE_Q4") != nullptr;
     if (trace_stage_q4 && bias_bins == 1025 && HSK == 128 && HSV == 128 && qk_ratio == 3 && neq1 >= 64 && KV > 1280) {
-        fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d\n",
-                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc);
+        fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d far_bias=%d\n",
+                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
 
     if (xe_fa_opt) {

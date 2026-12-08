@@ -19,6 +19,8 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
+const bool USE_FAR_BIAS = (Flags & 4096) != 0;
+
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
 layout (binding = 1) readonly buffer KF4 {FLOAT_TYPEV4 data_kf4[];};
@@ -287,6 +289,15 @@ void main() {
         fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
+    uint32_t bq, bh;
+    const bool bias_row = USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh);
+    const uint32_t far = BiasBins - 1;
+    int32_t query_pos = 0;
+    float far_bias = 0.0;
+    if (USE_FAR_BIAS && bias_row) {
+        query_pos = data_bias_idx[p.KV + bq];
+        far_bias = data_bias_table[(bq * p.neq2 + bh) * BiasBins + far];
+    }
     uint32_t j = (FLIP_DIRECT && row0 >= N) ? end_j : fl_next_tile(start_j);
     if (!FLIP_DIRECT && j < end_j) {
         fl_load_k(j, k_offset);
@@ -309,13 +320,26 @@ void main() {
             }
         }
 
+        bool far_tile = false;
+        if (USE_FAR_BIAS) {
+            // If the largest key position is far from the query, all keys use the far bin.
+            int32_t max_pos = lane < Bc ? data_bias_idx[j * Bc + lane] : int32_t(0x80000000u);
+            [[unroll]] for (uint32_t gap = Bc / 2; gap > 0; gap /= 2) {
+                max_pos = max(max_pos, subgroupShuffleXor(max_pos, gap));
+            }
+            max_pos = subgroupShuffle(max_pos, 0);
+            far_tile = query_pos >= max_pos && uint32_t(query_pos) - uint32_t(max_pos) >= far;
+        }
         float bv[FL_CPL];
         [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
             bv[k] = 0.0;
         }
-        {
-            uint32_t bq, bh;
-            if (USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh)) {
+        if (bias_row) {
+            if (USE_FAR_BIAS && far_tile) {
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    bv[k] = far_bias;
+                }
+            } else {
                 const uint32_t kv_col = j * Bc + lc * FL_CPL;
                 const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
                 uint32_t bin[FL_CPL];
