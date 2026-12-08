@@ -9575,6 +9575,7 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 }
 
 static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
+static constexpr uint32_t FA_FLAG_FOLDED_MASK = 2048;
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9733,7 +9734,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool sparse_prefill = query_rows || (try_sparse_prefill && ctx->device->architecture == AMD_RDNA3 &&
                                 !kv_rows && sparse_bound > 0 && (int64_t) KV >= (early_sparse && qsa_q8 && use_dequant_kv ? 4LL : 16LL) * sparse_bound &&
                                 HSK == 256 && HSV == 256 && (qk_ratio == 8 || qk_ratio == 12));
-    if ((N <= 8 || sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
+    static const bool try_deep_gqa = getenv("GGML_VK_TRY_DEEP_GQA") != nullptr;
+    const bool deep_gqa = try_deep_gqa && !disable_qtok_fold && ctx->device->architecture == AMD_RDNA3 &&
+                          tuning_params.path == FA_COOPMAT1 && !use_dequant_kv &&
+                          k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0 &&
+                          !kv_rows && !query_rows && KV > 1280 && N >= 64 && HSK == 128 && HSV == 128 &&
+                          neq2 == 24 && nek2 == 8 && nev2 == 8 && neq3 == 1 &&
+                          bias_bins == 1025 && sparse_bound == 0 && mask && nem0 == KV && nem1 == N &&
+                          nem2 == 1 && nem3 == 1 && ggml_is_contiguous(mask);
+    if ((N <= 8 || sparse_prefill || deep_gqa) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
@@ -9785,7 +9795,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
-    static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
     if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
@@ -9801,8 +9810,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                         (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
             fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
         }
-        // the mask opt bits are read for row block 0, so it has to hold every token
-        if (fold_pays && fold_params.path == tuning_params.path && fold_params.block_rows >= 2 * gqa_ratio && fold_params.block_rows >= neq1) {
+        // Only CM1 supports reading mask codes for folds beyond the first row block.
+        if (fold_pays && fold_params.path == tuning_params.path && fold_params.block_rows >= 2 * gqa_ratio &&
+            (fold_params.block_rows >= neq1 || deep_gqa)) {
             tuning_params = fold_params;
             gqa_tok = tuning_params.block_rows / gqa_ratio;
             N = gqa_tok * gqa_ratio;
@@ -9877,6 +9887,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
+    }
+    const bool folded_mask = deep_gqa && gqa_tok > 1;
+    if (folded_mask) {
+        fa_pipeline_state.flags |= FA_FLAG_FOLDED_MASK;
     }
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
@@ -9998,7 +10012,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     (long long) neq1, n_kv_max, split_k, ggml_type_name(k_type_eff));
         }
     } else if (gqa_ratio > 1) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        split_k = std::max(1u, shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z));
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
@@ -10011,6 +10025,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
+    }
+
+    static const bool trace_deep_gqa = getenv("GGML_VK_TRACE_DEEP_GQA") != nullptr;
+    if (trace_deep_gqa && bias_bins == 1025 && HSK == 128 && HSV == 128 && qk_ratio == 3 && neq1 >= 64 && KV > 1280) {
+        fprintf(stderr, "Vulkan deep GQA: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d\n",
+                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc);
     }
 
     if (xe_fa_opt) {
@@ -10043,18 +10063,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     const uint32_t mask_opt_num_dwords = CEIL_DIV(nem0, 16 * Bc);
-    const uint64_t mask_opt_size = sizeof(uint32_t) * mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2 * nem3;
+    const uint32_t mask_opt_rows = folded_mask ? gqa_tok : Br;
+    const uint32_t mask_opt_blocks = CEIL_DIV(nem1, mask_opt_rows);
+    const uint64_t mask_opt_size = sizeof(uint32_t) * mask_opt_num_dwords * mask_opt_blocks * nem2 * nem3;
 
     vk_pipeline pipeline_fa_mask_opt = nullptr;
     if (use_mask_opt) {
         {
             std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
             auto &pipelines = ctx->device->pipeline_fa_mask_opt;
-            auto it = pipelines.find({Br, Bc});
+            auto it = pipelines.find({mask_opt_rows, Bc});
             if (it != pipelines.end()) {
                 pipeline_fa_mask_opt = it->second;
             } else {
-                pipelines[{Br, Bc}] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
+                pipelines[{mask_opt_rows, Bc}] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
             }
         }
         assert(pipeline_fa_mask_opt);
@@ -10177,13 +10199,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             (uint32_t)(mask->nb[2] / sizeof(ggml_fp16_t)),
             (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
             mask_opt_num_dwords,
-            mask_opt_num_dwords * CEIL_DIV(nem1, Br),
-            mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2,
+            mask_opt_num_dwords * mask_opt_blocks,
+            mask_opt_num_dwords * mask_opt_blocks * nem2,
         };
 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
                                   { mask_buf, mask_opt_buf }, opt_pc,
-                                  { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
+                                  { mask_opt_num_dwords, mask_opt_blocks, nem2 * nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
