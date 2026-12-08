@@ -132,8 +132,15 @@ void main() {
                 if (r < Br) {
                     uint32_t d = dbase * 4 + dvec;
                     FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
-                    if (d < HSK / 4 && i * Br + r < N) {
-                        val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                    if (d < HSK / 4) {
+                        if (GQA_TOK > 1) {
+                            if (row_valid(r)) {
+                                const uint q_row = row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4;
+                                val = FLOAT_TYPEV4(data_qv4[q_row / 4 + d] * p.scale);
+                            }
+                        } else if (i * Br + r < N) {
+                            val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        }
                     }
                     Psh[r * qchunk_stride + dvec] = val;
                 }
