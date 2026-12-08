@@ -122,12 +122,9 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     const float d = float(data_a[ib].d);
     const uint qs = data_a[ib].qs[8 * ib32 + ib8];
-    const uint signs = pack32(u8vec4(
-        data_a[ib].qs[8*ib32 + 4],
-        data_a[ib].qs[8*ib32 + 5],
-        data_a[ib].qs[8*ib32 + 6],
-        data_a[ib].qs[8*ib32 + 7]
-    ));
+    const uint signs = pack32(u16vec2(
+        data_a_packed16[ib].qs[4 * ib32 + 2],
+        data_a_packed16[ib].qs[4 * ib32 + 3]));
     const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + (signs >> 28)));
     const uint32_t sign7 = bitfieldExtract(signs, 7 * int(ib8), 7);
     const uint sign = sign7 | (bitCount(sign7) << 7);
