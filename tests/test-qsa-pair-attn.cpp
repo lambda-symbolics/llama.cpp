@@ -4,6 +4,8 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -520,20 +522,72 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     std::printf("scratch bytes: F16 history=%zu merge=%zu reducer=%zu\n", k_half.bytes + v_half.bytes,
                 paired.bytes, splits > 1 ? split_count * sizeof(float) : 0);
 }
+
+int replay(fixture & gpu, const std::string & dir, const char * path, uint32_t splits) {
+    std::ifstream input(path, std::ios::binary);
+    std::string header, version, trailing;
+    uint32_t layer, queries, slots, depth, kv_heads;
+    std::getline(input, header);
+    std::istringstream fields(header);
+    if (!(fields >> version >> layer >> queries >> slots >> depth >> kv_heads) || fields >> trailing ||
+            version != "QSA_ROWS_V1" || queries == 0 || queries > 1024 || slots == 0 || slots > 2051 ||
+            depth == 0 || depth > 176128 || kv_heads == 0 || kv_heads > 4 || splits == 0 || splits > 8) {
+        std::fprintf(stderr, "Invalid captured row header or split count.\n");
+        return 2;
+    }
+    std::vector<row> rows(queries);
+    for (auto & r : rows) {
+        bool padded = false;
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            uint8_t bytes[4];
+            if (!input.read(reinterpret_cast<char *>(bytes), sizeof(bytes))) {
+                std::fprintf(stderr, "Truncated captured rows.\n");
+                return 2;
+            }
+            const uint32_t cell = bytes[0] | uint32_t(bytes[1]) << 8 | uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24;
+            if (cell == invalid) {
+                padded = true;
+            } else if (padded || cell >= depth || (!r.empty() && cell <= r.back())) {
+                std::fprintf(stderr, "Invalid cell or padding in captured rows.\n");
+                return 2;
+            } else {
+                r.push_back(cell);
+            }
+        }
+    }
+    if (input.peek() != std::char_traits<char>::eof()) {
+        std::fprintf(stderr, "Unexpected data after captured rows.\n");
+        return 2;
+    }
+    std::printf("layer=%u\n", layer);
+    run(gpu, dir, rows, slots, depth, kv_heads, splits, false, true);
+    return 0;
+}
 } // namespace
 
 int main(int argc, char ** argv) {
-    assert(argc == 4);
+    if (argc != 4 && argc != 6) {
+        std::fprintf(stderr, "Usage: %s SHADER_DIR DEVICE edge|deep|replay [ROWS SPLITS]\n", argv[0]);
+        return 1;
+    }
     const std::string dir = argv[1], mode = argv[3];
     fixture gpu(std::stoul(argv[2]));
-    if (mode == "edge") {
+    if (mode == "edge" && argc == 4) {
         for (const uint32_t splits : {1u, 3u, 7u}) {
             for (bool mask : {false, true}) {
                 run(gpu, dir, edge_queries(), 133, 640, 2, splits, mask, false);
             }
         }
-    } else {
-        assert(mode == "deep");
+    } else if (mode == "deep" && argc == 4) {
         run(gpu, dir, deep_queries(131072, 512, 266), 2051, 131072, 2, 1, false, true);
+    } else if (mode == "replay" && argc == 6) {
+        char * end;
+        const unsigned long splits = std::strtoul(argv[5], &end, 10);
+        if (*end || splits == 0 || splits > 8) {
+            return 1;
+        }
+        return replay(gpu, dir, argv[4], uint32_t(splits));
+    } else {
+        return 1;
     }
 }
