@@ -165,6 +165,10 @@ void main() {
                 if (GQA_TOK > 1) {
                     if (row_valid(r)) {
                         Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
+#ifdef FA_PAIRED_QUERY_ROWS
+                    } else {
+                        Qf[r * qstride + d] = FLOAT_TYPEV4(0);
+#endif
                     }
                 } else {
                     Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
@@ -254,6 +258,18 @@ void main() {
                     uint32_t c = (idx + tid) / (Br / 4);
                     uint32_t r = (idx + tid) % (Br / 4);
                     if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
+#ifdef FA_PAIRED_QUERY_ROWS
+                        const uint32_t entry = fa_pair_entry(j * Bc + c);
+                        const uint32_t cell = entry >> 2;
+                        const uint32_t row = r * 4;
+                        const uint32_t side = row / p.gqa_ratio;
+                        float mv = -1.0 / 0.0;
+                        if (cell < p.n_kv_cache && row_valid(row) && (entry & (1u << side)) != 0) {
+                            mv = USE_QUERY_ROWS ? 0.0 : float(data_m[fold_m_offset[0] + cell]);
+                        }
+                        mask_cache[idx / WorkGroupSize] = f16vec4(mv);
+                        max_mask = max(max_mask, mv);
+#else
                         uint32_t mcol;
                         bool m_active = fa_mask_index(j * Bc + c, mcol);
                         if (USE_BIAS && m_active && p.gqa_ratio > 1 && GQA_TOK == 1 && mask_opt_bits != MASK_OPT_ALL_ZERO) {
@@ -338,6 +354,7 @@ void main() {
                         } else if (USE_SPARSE) {
                             mask_cache[idx / WorkGroupSize] = f16vec4(USE_QUERY_ROWS ? -1.0 / 0.0 : NEG_FLT16_MAX);
                         }
+#endif
                     }
                 }
                 // skip the block if the mask is entirely -inf

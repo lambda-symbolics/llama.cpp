@@ -170,6 +170,14 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
          gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
          q_stride, k_stride, v_stride, m_stride, kv_indices_base;
 
+#ifdef FA_PAIRED_QUERY_ROWS
+uint32_t pair_count;
+
+uint32_t fa_pair_entry(uint32_t lin) {
+    return lin < pair_count ? uint32_t(data_kv_indices[kv_indices_base + lin]) : 0xffffffffu;
+}
+#endif
+
 #ifdef FA_KV_ROWS_SHMEM
 const uint32_t kv_rows_sh_size = !USE_KV_ROWS ? 4 : (Bc >= 128 ? Bc : 128);
 shared uint32_t kv_rows_sh[kv_rows_sh_size];
@@ -243,10 +251,18 @@ void init_indices()
     // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
     // partitions the n_kv_max blocks.
     if (USE_SPARSE) {
+#ifdef FA_PAIRED_QUERY_ROWS
+        // The first word is the count. The other words have two membership bits.
+        const uint32_t pair_row = iq3 * CEIL_DIV(p.nem1, 2) + gqa_iq1;
+        kv_indices_base = pair_row * (2 * p.split_kv + 1);
+        pair_count = min(uint32_t(data_kv_indices[kv_indices_base++]), 2 * p.split_kv);
+        uint32_t total_blocks = CEIL_DIV(pair_count, Bc);
+#else
         uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
         kv_indices_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
 
         uint32_t total_blocks = CEIL_DIV(p.split_kv, Bc);
+#endif
         uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);
         start_j = min(split_k_index * per_blocks, total_blocks);
         end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
@@ -276,11 +292,15 @@ bool fa_kv_index(uint lin, out uint kv_col) {
     }
 #endif
     if (GATHER_KV) {
+#ifdef FA_PAIRED_QUERY_ROWS
+        uint idx = fa_pair_entry(lin) >> 2;
+#else
         if (lin >= (USE_SPARSE ? p.split_kv : KV)) {
             kv_col = 0;
             return false;
         }
         uint idx = uint(data_kv_indices[kv_indices_base + lin]);
+#endif
         bool valid = idx < p.n_kv_cache;
         kv_col = valid ? idx : 0;
         return valid;
