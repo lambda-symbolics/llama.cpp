@@ -120,6 +120,8 @@ int main(int argc, char ** argv) {
     check(backend, 8192, 4, 1, 17);
     check(backend, 8192, 128, 1, 17);
     check(backend, 16384, 896, 1, 257);
+    check(backend, 16384, 960, 1, 257);
+    check(backend, 16384, 1024, 1, 257);
     check(backend, 176128, 64, 1, 2051);
     ggml_backend_free(backend);
 }

@@ -7587,8 +7587,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ((src0->type == GGML_TYPE_Q5_K && ne01 == 8192 && ne10 == 256) ||
          (src0->type == GGML_TYPE_Q6_K && ne01 == 2048 && ne10 == 4096));
     static const bool force_dense_f16 = getenv("GGML_VK_TRY_DENSE_K_F16") != nullptr;
+    const bool gsq_prefill_width = ne11 == 896 || ne11 == 960 || ne11 == 1024;
     const bool gsq_dense_896_shape = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_support &&
-            !ctx->device->coopmat2 && src1->type == GGML_TYPE_F32 && ne11 == 896 &&
+            !ctx->device->coopmat2 && src1->type == GGML_TYPE_F32 && gsq_prefill_width &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && !x_non_contig && ggml_is_contiguous(src1) &&
             (((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
               (((ne01 == 12288 || ne01 == 8192) && ne10 == 2048) || (ne01 == 2048 && ne10 == 4096))) ||
@@ -7598,7 +7599,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst)) != nullptr;
     const bool qwen_hc_up_shape = ctx->device->architecture == AMD_RDNA3 && ctx->device->coopmat_support &&
         src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
-        ne01 == 8192 && ne11 == 896 && ne10 == 256 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+        ne01 == 8192 && gsq_prefill_width && ne10 == 256 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
         !x_non_contig && ggml_is_contiguous(src1) && strncmp(dst->name, "hc_gate-", 8) == 0;
     static const bool force_hc_up_f16 = getenv("GGML_VK_TRY_HC_UP_F16") != nullptr;
     const bool hc_up_f16 = qwen_hc_up_shape && force_hc_up_f16 && ggml_vk_src1_prec_allows_q8(dst) &&
@@ -7664,10 +7665,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     if (gsq_dense_896_shape && getenv("GGML_VK_TRACE_GSQ_DENSE_896_F16") != nullptr) {
-        static std::once_flag trace[3][3];
+        static std::once_flag trace[3][3][3];
         const int weight = src0->type == GGML_TYPE_Q4_K ? 0 : (src0->type == GGML_TYPE_Q5_K ? 1 : 2);
         const int shape = ne01 == 2048 ? 0 : (ne01 == 8192 || ne01 == 512 ? 1 : 2);
-        std::call_once(trace[weight][shape], [&]() {
+        std::call_once(trace[(ne11 - 896)/64][weight][shape], [&]() {
             std::cerr << "ggml_vulkan: GSQ dense A=" << ggml_type_name(mmp_type_a)
                       << " B=" << ggml_type_name(mmp_type_b) << " pipeline=" << pipeline->name
                       << " m=" << ne01 << " n=" << ne11 << " k=" << ne10 << std::endl;
@@ -8843,7 +8844,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     const bool gsq_routed_f16_shape = ctx->device->architecture == AMD_RDNA3 &&
             !x_non_contig && ne00 == 2048 && ne01 == 512 && n_as == 256 && src0->ne[3] == 1 &&
-            nei0 == 8 && (nei1 == 512 || nei1 == 896) && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            nei0 == 8 && (nei1 == 512 || nei1 == 896 || nei1 == 960 || nei1 == 1024) && ids->ne[2] == 1 && ids->ne[3] == 1 &&
             ne11 == 1 && ne12 == nei1 && ne13 == 1 && ggml_is_contiguous(src1);
     static const bool try_gsq_routed_f16 = getenv("GGML_VK_TRY_GSQ_ROUTED_F16") != nullptr;
     // The F16 preference leaves the available Q8_1 pipelines ahead of F16.
@@ -8906,8 +8907,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
-        static std::once_flag trace[2][GGML_TYPE_COUNT];
-        std::call_once(trace[nei1 == 896][src0->type], [&]() {
+        static std::once_flag trace[4][GGML_TYPE_COUNT];
+        const int shape = nei1 == 512 ? 0 : nei1 == 896 ? 1 : nei1 == 960 ? 2 : 3;
+        std::call_once(trace[shape][src0->type], [&]() {
             std::cerr << "ggml_vulkan: GSQ routed A=" << ggml_type_name(src0->type)
                       << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
                       << " m=" << ne01 << " k=" << ne00 << " tokens=" << nei1 << std::endl;
@@ -13677,8 +13679,15 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     static const bool try_pool_topk_radix = getenv("GGML_VK_TRY_POOL_TOPK_RADIX") != nullptr;
     const bool pool_topk_radix = try_pool_topk_radix && ctx->device->architecture == AMD_RDNA3 &&
         ctx->device->pipeline_topk_radix_f32 && src0->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && nrows == 896 && k == 512 && ncols > 1024 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && (nrows == 896 || nrows == 960 || nrows == 1024) &&
+        k == 512 && ncols > 1024 &&
         strncmp(dst->name, "indexer_top_k-", 14) == 0;
+    if (pool_topk_radix && getenv("GGML_VK_TRACE_QUERY_ROWS") != nullptr) {
+        static std::once_flag trace[3];
+        std::call_once(trace[(nrows - 896)/64], [&]() {
+            fprintf(stderr, "Vulkan pooled radix: queries=%u columns=%u k=%u\n", nrows, ncols, k);
+        });
+    }
     // Use the tournament path where it fits, unless the pooled radix trial is enabled.
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     if (pool_topk_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
@@ -18069,7 +18078,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
                     k->ne[2] < 1 || k->ne[2] > 4 || k->ne[2] != v->ne[2] || q->ne[2] != 8*k->ne[2] ||
                     k->ne[1] != v->ne[1] || k->ne[1] < 1 || k->ne[1] > 176128 ||
-                    q->ne[1] < 1 || q->ne[1] > 896 || q->ne[3] < 1 || q->ne[3] > 2 ||
+                    q->ne[1] < 1 || q->ne[1] > 1024 || q->ne[3] < 1 || q->ne[3] > 2 ||
                     k->ne[3] != q->ne[3] || v->ne[3] != q->ne[3] ||
                     !rows || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
                     rows->ne[0] < 1 || rows->ne[0] > 2051 || rows->ne[1] != q->ne[1] ||
