@@ -2956,6 +2956,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
+        auto cm1_create_routed_bn16 = [&](vk_matmul_pipeline_key key, const std::string& name, size_t len, const void* data,
+                                          uint32_t pc_size, uint32_t pc, const spec_fn_t& spec) {
+            std::vector<vk_tile_config> narrow;
+            add_narrow_n_cm1_tile(narrow, key.type_a, 16);
+            if (!narrow.empty() && ggml_vk_matmul_shmem_support(device, narrow[0].warptile, true, key.type_a)) {
+                // Other routed shapes use the default map.
+                narrow[0].narrow_n_max = 0;
+                key.routed_bn16 = true;
+                create_mm_pipelines(key, narrow, name, len, data, pc_size, pc, spec, false, true, 0, true, true);
+            }
+        };
+
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                               const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
@@ -2965,14 +2977,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (key.mul_mat_id && device->architecture == AMD_RDNA3 &&
                     (key.type_a == GGML_TYPE_IQ2_XS || key.type_a == GGML_TYPE_IQ2_S) &&
                     getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr) {
-                std::vector<vk_tile_config> narrow;
-                add_narrow_n_cm1_tile(narrow, key.type_a, 16);
-                if (!narrow.empty() && ggml_vk_matmul_shmem_support(device, narrow[0].warptile, true, key.type_a)) {
-                    // Keep the default map for every other routed shape and for fallback.
-                    narrow[0].narrow_n_max = 0;
-                    key.qwen_bn16 = true;
-                    create_mm_pipelines(key, narrow, name + "_qwen_bn16", len, data, pc_size, pc, cm1_spec, false, true, 0, true, true);
-                }
+                cm1_create_routed_bn16(key, name + "_qwen_bn16", len, data, pc_size, pc, cm1_spec);
             }
         };
         auto cm1_create_quant = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
@@ -2981,6 +2986,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
+
+            if (key.mul_mat_id && device->architecture == AMD_RDNA3 &&
+                    key.type_a == GGML_TYPE_Q2_K && key.type_b == GGML_TYPE_F32 && key.f16acc) {
+                const char * flag = getenv("GGML_VK_TRY_MAJORANA_Q2_K_MMID_BN16");
+                if (flag != nullptr && strcmp(flag, "1") == 0) {
+                    cm1_create_routed_bn16(key, name + "_majorana_bn16", len, data, pc_size, pc, qs);
+                }
+            }
         };
         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
@@ -7210,9 +7223,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false, bool qwen_bn16 = false) {
+        bool mul_mat_id = false, bool stream_k = false, bool routed_bn16 = false) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, qwen_bn16};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, routed_bn16};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -8878,7 +8891,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             nei0 == 8 && nei1 == 512 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
             src1->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == 512 && ne13 == 1 &&
             ggml_is_contiguous(src1) && !qx_needs_dequant;
-    if (qwen_iq2_shape && getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr) {
+    const bool majorana_q2_shape = ctx->device->architecture == AMD_RDNA3 &&
+            src0->type == GGML_TYPE_Q2_K && ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+            nei0 == 8 && nei1 == 256 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            src1->type == GGML_TYPE_F32 && y_kernel_type == GGML_TYPE_F32 && ne11 == 1 && ne12 == nei1 && ne13 == 1 &&
+            ggml_is_contiguous(src1) && !qx_needs_dequant;
+    if (majorana_q2_shape || (qwen_iq2_shape && getenv("GGML_VK_TRY_QWEN_IQ2_MMID_BN16") != nullptr)) {
         const auto * narrow = ggml_vk_get_mul_mat_mat_pipeline_map(
                 ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, true);
         if (narrow != nullptr) {
@@ -8905,6 +8923,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    static const bool trace_majorana_routed = getenv("GGML_VK_TRACE_MAJORANA_ROUTED") != nullptr;
+    if (trace_majorana_routed && majorana_q2_shape) {
+        static std::once_flag trace;
+        std::call_once(trace, [&]() {
+            std::cerr << "ggml_vulkan: Majorana routed A=" << ggml_type_name(src0->type)
+                      << " B=" << ggml_type_name(y_kernel_type) << " pipeline=" << pipeline->name
+                      << " m=" << ne01 << " k=" << ne00 << " tokens=" << nei1
+                      << " tile=" << pipeline->wg_denoms[0] << "x" << bn << std::endl;
+        });
     }
     if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
