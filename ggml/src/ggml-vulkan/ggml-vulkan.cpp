@@ -12425,6 +12425,14 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
                       << " K=" << ggml_type_name(k->type) << " keys=" << n_kv << " BT=" << bt << std::endl;
         });
     }
+    if (n_tokens >= 32 && n_heads == 4 && n_kv >= 32768 && k->type == GGML_TYPE_Q8_0 &&
+            ggml_is_contiguous(k) && getenv("GGML_VK_TRACE_INDEXER_POOL_PREFILL") != nullptr) {
+        static std::once_flag trace_once;
+        std::call_once(trace_once, [&]() {
+            std::cerr << "ggml_vulkan: prefill indexer pipeline=" << pipeline->name
+                      << " K=q8_0 keys=" << n_kv << " queries=" << n_tokens << " BT=" << bt << std::endl;
+        });
+    }
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 
