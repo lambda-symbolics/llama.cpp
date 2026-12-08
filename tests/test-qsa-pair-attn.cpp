@@ -416,6 +416,8 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
 
     gpu.reset_descriptors();
     const auto merge = gpu.make(dir + "/pair.spv", {&raw, &paired}, 12);
+    const char * compare_merge = std::getenv("QSA_COMPARE_MERGE");
+    const auto candidate = compare_merge ? gpu.make(compare_merge, {&raw, &paired}, 12) : pipeline{};
     const auto reduce = gpu.make(dir + "/reduce.spv", {&partial, &q, &dst}, 24, {64}, true);
     const auto unpack_k = gpu.make(dir + "/dequant.spv", {&k, &k_half, &raw}, 20);
     const auto unpack_v = gpu.make(dir + "/dequant.spv", {&v, &v_half, &raw}, 20);
@@ -433,10 +435,14 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     const auto control_f16 = attention(false, true);
     const auto paired_q8 = attention(true, false);
     const auto paired_f16 = attention(true, true);
-    const std::array<const char *, 6> arms = {"control-q8", "duplicate-q8", "union-q8", "control-f16", "duplicate-f16", "union-f16"};
+    constexpr uint32_t union_f16 = 5, candidate_f16 = 6;
+    const std::array<const char *, 7> arms = {"control-q8", "duplicate-q8", "union-q8", "control-f16", "duplicate-f16",
+                                               "union-f16", "candidate-f16"};
+    const uint32_t arm_count = compare_merge ? arms.size() : arms.size() - 1;
+    const auto mode = [](uint32_t arm) { return arm == candidate_f16 ? 2 : arm % 3; };
 
-    const auto build_pairs = [&](uint32_t merge_mode) {
-        gpu.dispatch(merge, std::array<uint32_t, 3>{queries, slots, merge_mode == 2 ? 1u : 0u}, pairs);
+    const auto build_pairs = [&](uint32_t arm) {
+        gpu.dispatch(arm == candidate_f16 ? candidate : merge, std::array<uint32_t, 3>{queries, slots, mode(arm) == 2 ? 1u : 0u}, pairs);
         gpu.compute_barrier();
     };
     const auto unpack = [&]() {
@@ -446,13 +452,13 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
         gpu.compute_barrier();
     };
     const auto record = [&](uint32_t arm, bool full) {
-        const uint32_t merge_mode = arm % 3;
-        const bool fold = merge_mode != 0;
+        const bool fold = mode(arm) != 0;
         const bool staged = arm >= 3;
         const auto & p = fold ? (staged ? paired_f16 : paired_q8) : (staged ? control_f16 : control_q8);
         if (full && staged) { unpack(); }
-        if (full && fold) { build_pairs(merge_mode); }
         gpu.stamp(1);
+        if (full && fold) { build_pairs(arm); }
+        gpu.stamp(2);
         const uint32_t stride = staged ? width : width * kv_heads / 32;
         const uint32_t head_bytes = staged ? width * depth * 2 : width / 32 * sizeof(q8_block);
         const uint32_t stream_bytes = staged ? width * depth * kv_heads * 2 : uint32_t(k_data.size() * sizeof(q8_block));
@@ -464,7 +470,7 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
             gpu.compute_barrier();
             gpu.dispatch(reduce, std::array<uint32_t, 6>{width, heads, queries, 1, splits, 0}, heads, width / 64, queries);
         }
-        gpu.stamp(2);
+        gpu.stamp(3);
     };
     const auto submit = [&](uint32_t arm, bool full) {
         gpu.begin();
@@ -475,7 +481,8 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     };
 
     std::vector<float> control;
-    for (uint32_t arm = 0; arm < arms.size(); ++arm) {
+    std::vector<float> union_output;
+    for (uint32_t arm = 0; arm < arm_count; ++arm) {
         gpu.upload(dst, std::vector<float>(out_count + 16, guard));
         if (splits > 1) { gpu.upload(partial, std::vector<float>(split_count + 16, guard)); }
         submit(arm, true);
@@ -494,29 +501,37 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
         oracle(got, q_data, k_data, v_data, rows, kv_heads, use_mask);
         if (arm == 0) { control = got; }
         else { compare(got, control, out_count); }
+        if (compare_merge && arm == union_f16) { union_output = got; }
+        if (arm == candidate_f16) { assert(got == union_output); }
     }
     if (!timing) { return; }
 
+    const auto report = [&](const char * name, uint32_t arm, std::vector<double> & times) {
+        std::printf("%s %s us:", name, arms[arm]);
+        for (double t : times) { std::printf(" %.2f", t); }
+        std::sort(times.begin(), times.end());
+        std::printf(" median=%.2f\n", (times[10] + times[11]) / 2);
+    };
     for (bool full : {false, true}) {
-        std::array<std::vector<double>, arms.size()> samples;
+        std::array<std::vector<double>, arms.size()> samples, merges;
         for (uint32_t round = 0; round < 26; ++round) {
-            for (uint32_t i = 0; i < arms.size(); ++i) {
-                const uint32_t arm = round % 2 == 0 ? i : uint32_t(arms.size() - 1 - i);
-                if (!full && arm % 3 != 0) {
+            for (uint32_t i = 0; i < arm_count; ++i) {
+                const uint32_t arm = round % 2 == 0 ? i : arm_count - 1 - i;
+                if (!full && mode(arm) != 0) {
                     gpu.begin();
-                    build_pairs(arm % 3);
+                    build_pairs(arm);
                     gpu.finish();
                 }
                 submit(arm, full);
-                if (round >= 4) { samples[arm].push_back(gpu.elapsed(full ? 0 : 1, 2)); }
+                if (round >= 4) {
+                    samples[arm].push_back(gpu.elapsed(full ? 0 : 2, 3));
+                    if (full && mode(arm) != 0) { merges[arm].push_back(gpu.elapsed(1, 2)); }
+                }
             }
         }
-        for (uint32_t arm = 0; arm < arms.size(); ++arm) {
-            auto & times = samples[arm];
-            std::printf("%s %s us:", full ? "full" : "attention", arms[arm]);
-            for (double t : times) { std::printf(" %.2f", t); }
-            std::sort(times.begin(), times.end());
-            std::printf(" median=%.2f\n", (times[10] + times[11]) / 2);
+        for (uint32_t arm = 0; arm < arm_count; ++arm) {
+            report(full ? "full" : "attention", arm, samples[arm]);
+            if (!merges[arm].empty()) { report("merge", arm, merges[arm]); }
         }
     }
     std::printf("scratch bytes: F16 history=%zu merge=%zu reducer=%zu\n", k_half.bytes + v_half.bytes,

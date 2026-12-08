@@ -35,11 +35,12 @@ pass a private row file and the split count reported by the Vulkan trace:
 ./build-pair-attn/test-qsa-pair-attn build-pair-attn 0 replay layer-7.rows 1
 ```
 
+Set `QSA_COMPARE_MERGE` to a second merge SPIR-V file to add an F16 union arm. The two F16 union arms use the same attention pipeline and must return identical output. The `merge` timer includes the list dispatch and the barrier before attention.
+
 The header is `QSA_ROWS_V1 layer queries capacity depth kv_heads` followed by
 a newline. The payload contains `queries × capacity` little-endian 32-bit
 IDs in query order. Each row has strictly increasing cell IDs followed by
-`0xffffffff` padding. The fixture uses synthetic Q/K/V and checks all six
-arms against the same CPU reference before timing them.
+`0xffffffff` padding. The fixture uses synthetic Q/K/V and checks all arms against the same CPU reference before timing them.
 The edge cases cover empty splits, identical and disjoint rows, unequal row
 lengths, shifted overlap, the last odd query and a separate mask for each
 query. The CPU reference uses the original rows and dequantizes Q8_0 cells
