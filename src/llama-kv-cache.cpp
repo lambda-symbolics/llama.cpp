@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-relative-pos.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -8,9 +9,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -2145,6 +2148,22 @@ bool llama_kv_cache::has_cell_ext() const {
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
+    static const bool fill_prefix = [] {
+        const char * flag = std::getenv("LLAMA_TRY_REL_POS_PREFIX_FILL");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (fill_prefix && n_stream == 1 && n_kv >= 8192 && ubatch->n_tokens >= 32 &&
+            extent <= uint32_t(std::numeric_limits<int32_t>::max())) {
+        llama_relative_pos_prefix prefix;
+        if (prefix.detect(v_cells.at(0), n_kv)) {
+            std::unique_ptr<int32_t[]> data(new int32_t[n_kv * ubatch->n_tokens]);
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                prefix.fill(data.get() + i*n_kv, n_kv, ubatch->pos[i], int32_t(extent));
+            }
+            ggml_backend_tensor_set(dst, data.get(), 0, ggml_nbytes(dst));
+            return;
+        }
+    }
     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
