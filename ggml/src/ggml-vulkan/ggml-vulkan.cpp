@@ -3734,6 +3734,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], "dequant_q4_0_transpose", dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -9706,7 +9707,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                         k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && neq1 >= 64;
     // Try gathering Q8 rows directly instead of unpacking the entire history before sparse attention.
     const bool gather_q8 = direct_q8 && (query_rows || (qsa_q8 && (int64_t) KV >= 16LL * sparse_bound));
+    static const bool try_stage_q4 = getenv("GGML_VK_TRY_MAJORANA_STAGE_Q4") != nullptr;
+    const bool stage_q4 = try_stage_q4 && ctx->device->architecture == AMD_RDNA3 && !kv_rows && !query_rows &&
+                          k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0 &&
+                          HSK == 128 && HSV == 128 && bias_bins == 1025 && sparse_bound == 0 &&
+                          neq2 == 24 && nek2 == 8 && nev2 == 8 && neq3 == 1 && KV > 1280;
+    const bool q4_kv = k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0;
     const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 && !gather_q8 &&
+                                (!q4_kv || stage_q4) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -10011,6 +10019,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
+    }
+    static const bool trace_stage_q4 = getenv("GGML_VK_TRACE_MAJORANA_STAGE_Q4") != nullptr;
+    if (trace_stage_q4 && bias_bins == 1025 && HSK == 128 && HSV == 128 && qk_ratio == 3 && neq1 >= 64 && KV > 1280) {
+        fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d\n",
+                KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc);
     }
 
     if (xe_fa_opt) {

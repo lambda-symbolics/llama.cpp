@@ -19,7 +19,18 @@ void main() {
     }
 
     const uint q_idx = 8*il;
+#ifdef DEQUANT_TRANSPOSE
+    // Read [HS, NH, KV, NS] and write [HS, KV, NH, NS].
+    const uint hs = p.M, nh = p.K, kv = p.stride_a;
+    const uint e0 = ib * 32;
+    const uint b_idx = (e0 % hs)
+                     + ((e0 / (hs * nh)) % kv) * hs
+                     + ((e0 / hs) % nh) * (hs * kv)
+                     + (e0 / (hs * nh * kv)) * (hs * kv * nh)
+                     + q_idx;
+#else
     const uint b_idx = 1024*i + 32*ir + q_idx;
+#endif
 
     const float d = float(data_a[ib].d);
 
