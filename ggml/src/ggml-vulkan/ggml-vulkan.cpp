@@ -4395,6 +4395,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     if (device->architecture == AMD_RDNA3) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_f32, "lightning_indexer_bt1_f32", lightning_indexer_bt1_f32_len, lightning_indexer_bt1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_q8_0, "lightning_indexer_bt1_q8_0", lightning_indexer_bt1_f32_len, lightning_indexer_bt1_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)GGML_TYPE_Q8_0, fa_block_bytes(GGML_TYPE_Q8_0)}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt1_pooled_q8_0, "lightning_indexer_bt1_pooled_q8_0", lightning_indexer_bt1_pooled_q8_0_len, lightning_indexer_bt1_pooled_q8_0_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants) + sizeof(uint32_t), {1, 1, 1}, {(uint32_t)GGML_TYPE_Q8_0, fa_block_bytes(GGML_TYPE_Q8_0)}, 1, true);
     }
 
@@ -10710,7 +10711,8 @@ static bool ggml_vk_lightning_indexer_use_bt32(ggml_backend_vk_context * ctx, co
 static bool ggml_vk_lightning_indexer_use_bt1(ggml_backend_vk_context * ctx, const ggml_tensor * q, const ggml_tensor * k) {
     static const char * try_bt1 = getenv("GGML_VK_TRY_INDEXER_BT1");
     return try_bt1 != nullptr && strcmp(try_bt1, "1") == 0 && ctx->device->architecture == AMD_RDNA3 &&
-           q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] == 1 && k->type == GGML_TYPE_F32;
+           q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] == 1 &&
+           (k->type == GGML_TYPE_F32 || (k->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(k)));
 }
 
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
@@ -11166,7 +11168,8 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 return ctx->device->pipeline_lightning_indexer_bt32_f32[src1->type];
             }
             if (ggml_vk_lightning_indexer_use_bt1(ctx, src0, src1)) {
-                return ctx->device->pipeline_lightning_indexer_bt1_f32;
+                return src1->type == GGML_TYPE_Q8_0 ? ctx->device->pipeline_lightning_indexer_bt1_q8_0 :
+                                                     ctx->device->pipeline_lightning_indexer_bt1_f32;
             }
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
@@ -12349,7 +12352,8 @@ static bool ggml_vk_can_fuse_indexer_pool_cells(ggml_backend_vk_context * ctx, c
     const auto * q = score->src[0];
     const auto * mask = score->src[3];
     const size_t block = ggml_type_size(GGML_TYPE_Q8_0);
-    if (!ggml_vk_lightning_indexer_use_bt1(ctx, q, reshape) || q->ne[3] != 1 || mask->ne[3] != 1 ||
+    if (reshape->type != GGML_TYPE_F32 || !ggml_vk_lightning_indexer_use_bt1(ctx, q, reshape) ||
+            q->ne[3] != 1 || mask->ne[3] != 1 ||
             cache->type != GGML_TYPE_Q8_0 || cache->ne[0] != 128 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
             cache->nb[0] != block || cache->nb[1] < 4 * block || cache->nb[1] % block != 0 ||
             ggml_nbytes(cache) > UINT32_MAX / 2 || cells->type != GGML_TYPE_I32 || cells->view_src ||

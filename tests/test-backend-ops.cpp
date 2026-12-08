@@ -16027,7 +16027,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int kv : {63, 64, 65, 43009}) {
         for (auto [ns, nm] : {std::pair{1, 1}, std::pair{2, 1}, std::pair{2, 2}}) {
-            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 1, ns, nm, GGML_TYPE_F32));
+            for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 1, ns, nm, type_K));
+            }
         }
     }
     return test_cases;
