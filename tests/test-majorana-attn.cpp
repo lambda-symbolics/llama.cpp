@@ -66,6 +66,9 @@ struct inputs {
         if (c.edge) {
             positions[4] = std::numeric_limits<int32_t>::max();
             positions[6] = -1;
+            positions[39] = std::numeric_limits<int32_t>::min();
+            positions[67] = c.kv - c.padding - c.queries;
+            positions[99] = positions[67] - (bins - 1);
         }
         const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int t = 0; t < c.queries; ++t) {
