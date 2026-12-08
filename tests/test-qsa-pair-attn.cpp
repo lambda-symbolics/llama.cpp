@@ -419,8 +419,8 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     const auto reduce = gpu.make(dir + "/reduce.spv", {&partial, &q, &dst}, 24, {64}, true);
     const auto unpack_k = gpu.make(dir + "/dequant.spv", {&k, &k_half, &raw}, 20);
     const auto unpack_v = gpu.make(dir + "/dequant.spv", {&v, &v_half, &raw}, 20);
-    const auto attention = [&](bool fold, bool staged) {
-        const uint32_t flags = 2 | 16 | (use_mask ? 0 : 1024);
+    const auto attention = [&](bool fold, bool staged, bool reuse_rows = false) {
+        const uint32_t flags = 2 | 16 | (use_mask ? 0 : 1024) | (reuse_rows ? 4096 : 0);
         const uint32_t type = staged ? f16 : q8_0;
         const uint32_t bytes = staged ? 2 : sizeof(q8_block);
         return gpu.make(dir + (fold ? "/paired.spv" : "/control.spv"),
@@ -433,7 +433,11 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     const auto control_f16 = attention(false, true);
     const auto paired_q8 = attention(true, false);
     const auto paired_f16 = attention(true, true);
-    const std::array<const char *, 6> arms = {"control-q8", "duplicate-q8", "union-q8", "control-f16", "duplicate-f16", "union-f16"};
+    const auto paired_reuse = attention(true, true, true);
+    constexpr uint32_t union_f16 = 5, reuse_f16 = 6;
+    const std::array<const char *, 7> arms = {"control-q8", "duplicate-q8", "union-q8", "control-f16", "duplicate-f16",
+                                               "union-f16", "union-f16-reuse"};
+    const auto merge_mode = [](uint32_t arm) { return arm == reuse_f16 ? 2u : arm % 3; };
 
     const auto build_pairs = [&](uint32_t merge_mode) {
         gpu.dispatch(merge, std::array<uint32_t, 3>{queries, slots, merge_mode == 2 ? 1u : 0u}, pairs);
@@ -446,12 +450,13 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
         gpu.compute_barrier();
     };
     const auto record = [&](uint32_t arm, bool full) {
-        const uint32_t merge_mode = arm % 3;
-        const bool fold = merge_mode != 0;
+        const uint32_t mode = merge_mode(arm);
+        const bool fold = mode != 0;
         const bool staged = arm >= 3;
-        const auto & p = fold ? (staged ? paired_f16 : paired_q8) : (staged ? control_f16 : control_q8);
+        const auto & p = arm == reuse_f16 ? paired_reuse :
+            (fold ? (staged ? paired_f16 : paired_q8) : (staged ? control_f16 : control_q8));
         if (full && staged) { unpack(); }
-        if (full && fold) { build_pairs(merge_mode); }
+        if (full && fold) { build_pairs(mode); }
         gpu.stamp(1);
         const uint32_t stride = staged ? width : width * kv_heads / 32;
         const uint32_t head_bytes = staged ? width * depth * 2 : width / 32 * sizeof(q8_block);
@@ -475,6 +480,7 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
     };
 
     std::vector<float> control;
+    std::vector<float> union_output;
     for (uint32_t arm = 0; arm < arms.size(); ++arm) {
         gpu.upload(dst, std::vector<float>(out_count + 16, guard));
         if (splits > 1) { gpu.upload(partial, std::vector<float>(split_count + 16, guard)); }
@@ -494,6 +500,8 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
         oracle(got, q_data, k_data, v_data, rows, kv_heads, use_mask);
         if (arm == 0) { control = got; }
         else { compare(got, control, out_count); }
+        if (arm == union_f16) { union_output = got; }
+        if (arm == reuse_f16) { assert(got == union_output); }
     }
     if (!timing) { return; }
 
@@ -502,9 +510,9 @@ void run(fixture & gpu, const std::string & dir, const std::vector<row> & rows, 
         for (uint32_t round = 0; round < 26; ++round) {
             for (uint32_t i = 0; i < arms.size(); ++i) {
                 const uint32_t arm = round % 2 == 0 ? i : uint32_t(arms.size() - 1 - i);
-                if (!full && arm % 3 != 0) {
+                if (!full && merge_mode(arm) != 0) {
                     gpu.begin();
-                    build_pairs(arm % 3);
+                    build_pairs(merge_mode(arm));
                     gpu.finish();
                 }
                 submit(arm, full);
