@@ -9,11 +9,9 @@
 #include <random>
 #include <vector>
 
-static void check(ggml_backend_t backend, int32_t kv, int32_t capacity) {
+static void check(ggml_backend_t backend, int32_t kv, int32_t capacity, int n_queries = 3, int n_streams = 2) {
     constexpr int n_picks = 512;
-    constexpr int n_queries = 3;
-    constexpr int n_streams = 2;
-    constexpr int n_rows = n_queries*n_streams;
+    const int n_rows = n_queries*n_streams;
     const int n_pools = kv/4;
     ggml_context * ctx = ggml_init({32*1024*1024, nullptr, false});
     GGML_ASSERT(ctx);
@@ -38,20 +36,23 @@ static void check(ggml_backend_t backend, int32_t kv, int32_t capacity) {
     b[2] = 31;
     b[3] = 32;
     for (int row = 0; row < n_rows; ++row) {
+        const int scenario = n_rows == 1 ? 4 : row;
         for (int i = 0; i < n_picks; ++i) {
-            p[row*n_picks + i] = row < 2 ? -1 : row == 2 ? 0 : row == 3 ? i + 16 : int(rng() % (n_pools + 4)) - 2;
+            p[row*n_picks + i] = scenario < 2 ? -1 : scenario == 2 ? 0 : scenario == 3 ? i + 16 : int(rng() % (n_pools + 4)) - 2;
         }
         for (int i = 0; i < n_pools; ++i) {
-            const uint32_t bits = row < 4 ? 0x3f800000u : score_bits[rng() % 12];
+            const uint32_t bits = scenario < 4 ? 0x3f800000u : score_bits[rng() % 12];
             std::memcpy(&s[row*n_pools + i], &bits, sizeof(bits));
         }
-        t[row*3 + 0] = row == 0 ? kv : 31;
-        t[row*3 + 1] = row == 3 ? kv - 2 : -1;
-        t[row*3 + 2] = row == 0 ? -1 : kv - 1;
-    }
-    for (int i = 0; i < 12; ++i) {
-        p[4*n_picks + i] = i;
-        std::memcpy(&s[4*n_pools + i], &score_bits[i], sizeof(score_bits[i]));
+        t[row*3 + 0] = scenario == 0 ? kv : 31;
+        t[row*3 + 1] = scenario == 3 ? kv - 2 : -1;
+        t[row*3 + 2] = scenario == 0 ? -1 : kv - 1;
+        if (scenario == 4) {
+            for (int i = 0; i < 12; ++i) {
+                p[row*n_picks + i] = i;
+                std::memcpy(&s[row*n_pools + i], &score_bits[i], sizeof(score_bits[i]));
+            }
+        }
     }
     auto * mask = ggml_top_k_mask(ctx, keep, picks, scores, blocks, tail);
     auto * reference = ggml_new_graph(ctx);
@@ -109,5 +110,6 @@ int main(int argc, char ** argv) {
             check(backend, kv, capacity);
         }
     }
+    check(backend, 172032, 2051, 1, 1);
     ggml_backend_free(backend);
 }

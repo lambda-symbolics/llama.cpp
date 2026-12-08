@@ -10,15 +10,16 @@
 #include <random>
 #include <vector>
 
-static void check(ggml_backend_t backend, int kv, int queries, int streams, int capacity) {
+static void check(ggml_backend_t backend, int kv, int queries, int streams, int capacity,
+        int kv_heads = 1, int single_count = 0) {
     constexpr int width = 256;
-    constexpr int heads = 8;
+    const int heads = 8*kv_heads;
     constexpr float scale = 1.0f / 16.0f;
     const int query_rows = queries*streams;
     ggml_context * ctx = ggml_init({1024*1024, nullptr, true});
     GGML_ASSERT(ctx);
     auto * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, queries, heads, streams);
-    auto * k_cache = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, width, 1, kv, streams);
+    auto * k_cache = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, width, kv_heads, kv, streams);
     auto * v_cache = ggml_dup_tensor(ctx, k_cache);
     auto * k = ggml_permute(ctx, k_cache, 0, 2, 1, 3);
     auto * v = ggml_permute(ctx, v_cache, 0, 2, 1, 3);
@@ -42,15 +43,27 @@ static void check(ggml_backend_t backend, int kv, int queries, int streams, int 
     std::vector<uint8_t> v_data(ggml_nbytes(v));
     fill(q_data);
     fill(floats);
-    GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), k_data.data(), 0, kv*streams, width, nullptr) == k_data.size());
+    const int cache_rows = kv*streams*kv_heads;
+    GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), k_data.data(), 0, cache_rows, width, nullptr) == k_data.size());
     fill(floats);
-    GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), v_data.data(), 0, kv*streams, width, nullptr) == v_data.size());
+    GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), v_data.data(), 0, cache_rows, width, nullptr) == v_data.size());
 
     std::vector<int32_t> row_data(query_rows*capacity, -1);
     const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
     std::vector<ggml_fp16_t> mask_data(size_t(query_rows)*kv, masked);
+    const auto selected_count = [&](int row) {
+        if (queries == 1) {
+            return single_count;
+        }
+        switch (row % 4) {
+            case 0: return 0;
+            case 1: return 1;
+            case 2: return capacity / 2;
+            default: return capacity;
+        }
+    };
     for (int i = 0; i < query_rows; ++i) {
-        const int count = i % 4 == 0 ? 0 : i % 4 == 1 ? 1 : i % 4 == 2 ? capacity / 2 : capacity;
+        const int count = selected_count(i);
         for (int j = 0; j < count; ++j) {
             const int cell = count == 1 ? kv - 1 - i : int(int64_t(j)*(kv-1)/(count-1));
             row_data[i*capacity + j] = cell;
@@ -76,8 +89,10 @@ static void check(ggml_backend_t backend, int kv, int queries, int streams, int 
     auto cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(cpu, 4);
     auto * q_ref = ggml_dup_tensor(ctx, q);
-    auto * k_ref = ggml_dup_tensor(ctx, k);
-    auto * v_ref = ggml_dup_tensor(ctx, v);
+    auto * k_ref_cache = ggml_dup_tensor(ctx, k_cache);
+    auto * v_ref_cache = ggml_dup_tensor(ctx, v_cache);
+    auto * k_ref = ggml_permute(ctx, k_ref_cache, 0, 2, 1, 3);
+    auto * v_ref = ggml_permute(ctx, v_ref_cache, 0, 2, 1, 3);
     auto * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, queries, 1, streams);
     auto * ref = ggml_flash_attn_ext(ctx, q_ref, k_ref, v_ref, mask, scale, 0.0f, 0.0f);
     GGML_ASSERT(ggml_prec_set_acc(ref, GGML_PREC_F32));
@@ -85,7 +100,7 @@ static void check(ggml_backend_t backend, int kv, int queries, int streams, int 
     ggml_build_forward_expand(reference, ref);
     auto ref_buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu);
     GGML_ASSERT(ref_buffer);
-    transfer(q_ref, k_ref, v_ref);
+    transfer(q_ref, k_ref_cache, v_ref_cache);
     ggml_backend_tensor_set(mask, mask_data.data(), 0, ggml_nbytes(mask));
     GGML_ASSERT(ggml_backend_graph_compute(cpu, reference) == GGML_STATUS_SUCCESS);
     std::vector<float> expected(output.size());
@@ -93,14 +108,14 @@ static void check(ggml_backend_t backend, int kv, int queries, int streams, int 
 
     float max_error = 0.0f;
     for (size_t i = 0; i < output.size(); ++i) {
-        const bool empty = (i / (width*heads)) % 4 == 0;
+        const bool empty = selected_count(i / (width*heads)) == 0;
         const float err = std::abs(output[i] - expected[i]);
         GGML_ASSERT(std::isfinite(output[i]) && std::isfinite(expected[i]));
         GGML_ASSERT(!empty || output[i] == 0.0f);
         max_error = std::max(max_error, err);
     }
-    std::printf("%s KV=%d queries=%d streams=%d capacity=%d: max error %.8g\n",
-                ggml_backend_name(backend), kv, queries, streams, capacity, double(max_error));
+    std::printf("%s KV=%d queries=%d streams=%d capacity=%d KV-heads=%d first-count=%d: max error %.8g\n",
+                ggml_backend_name(backend), kv, queries, streams, capacity, kv_heads, selected_count(0), double(max_error));
     std::fflush(stdout);
     GGML_ASSERT(max_error <= (ggml_backend_is_cpu(backend) ? 0.0f : 0.003f));
     ggml_backend_buffer_free(ref_buffer);
@@ -123,5 +138,9 @@ int main(int argc, char ** argv) {
     check(backend, 16384, 960, 1, 257);
     check(backend, 16384, 1024, 1, 257);
     check(backend, 176128, 64, 1, 2051);
+    for (int count : {0, 1, 1024}) {
+        check(backend, 8192, 1, 1, 2051, 2, count);
+    }
+    check(backend, 172032, 1, 1, 2051, 2, 2051);
     ggml_backend_free(backend);
 }
