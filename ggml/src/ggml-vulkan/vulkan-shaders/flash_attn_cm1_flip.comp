@@ -215,6 +215,9 @@ float fl_row_sum(float v) {
 }
 
 const bool USE_FAR_EPILOGUE = (Flags & 65536) != 0;
+const bool SEPARATE_P = (Flags & 131072) != 0;
+const uint32_t fl_pstride = Bc / 4;
+shared FLOAT_TYPEV4 p_separate[SEPARATE_P ? row_split * 16 * fl_pstride : 1];
 
 void fl_bias_values(out float bv[FL_CPL], const bool bias_row, const bool far_tile, const float far_bias,
                     const uint32_t bq, const uint32_t bh, const uint32_t col) {
@@ -259,6 +262,7 @@ void main() {
 
     const uint32_t ss_base = sg * 16 * fl_sstride;
     const uint32_t a_base = sg * 16 * fl_astride;
+    const uint32_t p_base = sg * 16 * fl_pstride;
 
     const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
 
@@ -375,7 +379,10 @@ void main() {
             }
         }
 
-        fl_sg_barrier();
+        // With separate P, the barrier before the previous P loads also orders the last S reads.
+        if (!SEPARATE_P) {
+            fl_sg_barrier();
+        }
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             coopMatStore(Sacc[c], sshf, ss_base + c * 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
         }
@@ -437,17 +444,29 @@ void main() {
             }
         }
 
-        fl_sg_barrier();
+        // With separate P, the barrier after the S stores also orders the previous P loads.
+        if (!SEPARATE_P) {
+            fl_sg_barrier();
+        }
         [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
             const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
             L += pv.x + pv.y + pv.z + pv.w;
-            fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
+            const uint32_t cfv = lc * (FL_CPL / 4) + v;
+            if (SEPARATE_P) {
+                p_separate[p_base + lr * fl_pstride + cfv] = FLOAT_TYPEV4(pv);
+            } else {
+                fl_store_a(a_base + lr * fl_astride, cfv, FLOAT_TYPEV4(pv));
+            }
         }
         fl_sg_barrier();
 
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Pa[Bc / 16];
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
-            fl_load_a(Pa[c], a_base + c * (4 / FL_PACK));
+            if (SEPARATE_P) {
+                coopMatLoad(Pa[c], p_separate, p_base + c * 4, fl_pstride, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                fl_load_a(Pa[c], a_base + c * (4 / FL_PACK));
+            }
         }
 
         [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
