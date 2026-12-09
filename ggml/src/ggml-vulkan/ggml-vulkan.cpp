@@ -3166,6 +3166,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   matmul_id_subgroup_q6_k_q8_1_cm1_len,   matmul_id_subgroup_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (rdna3 && device->integer_dot_product && getenv("GGML_VK_TRY_MAJORANA_ROUTED_Q8") != nullptr) {
+            // Use the shared memory limit for the subgroup shader.
+            std::vector<vk_tile_config> tc;
+            for (const auto & tile : {vk_tile_config{s_warptile_mmqid_int_k, s_mmq_wg_denoms, s_align},
+                                     vk_tile_config{m_warptile_mmqid_int_k, m_mmq_wg_denoms, m_align},
+                                     vk_tile_config{l_warptile_mmqid_int_k, l_mmq_wg_denoms, l_align}}) {
+                if (!ggml_vk_matmul_int_shmem_support(device, tile.warptile, true, GGML_TYPE_Q2_K)) {
+                    break;
+                }
+                tc.push_back(tile);
+            }
+            if (!tc.empty()) {
+                const spec_fn_t spec = [&](const std::vector<uint32_t>& wt, bool) {
+                    auto constants = wt;
+                    constants.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                    return constants;
+                };
+                create_mm_pipelines({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc,
+                    "matmul_id_q2_k_q8_1", matmul_id_q2_k_q8_1_len, matmul_id_q2_k_q8_1_data,
+                    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, spec, false, false, 0, false);
+            }
+        }
+#endif
     } else
 #endif  // defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     {
@@ -8841,7 +8865,14 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
+    const bool majorana_routed_q8 = ctx->device->architecture == AMD_RDNA3 &&
+            ctx->device->coopmat_support && !ctx->device->coopmat2 && src0->type == GGML_TYPE_Q2_K;
+    const bool majorana_gate_up = !x_non_contig && ggml_is_contiguous(src0) &&
+            ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+            nei0 == 8 && (nei1 == 512 || nei1 == 768 || nei1 == 1024) && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ne11 == 1 && ne12 == nei1 && ne13 == 1;
+    const bool can_quantize_y = (!majorana_routed_q8 || majorana_gate_up) &&
+                                ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     const bool gsq_routed_f16_shape = ctx->device->architecture == AMD_RDNA3 &&
             !x_non_contig && ne00 == 2048 && ne01 == 512 && n_as == 256 && src0->ne[3] == 1 &&
