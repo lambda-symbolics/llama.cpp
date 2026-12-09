@@ -14,9 +14,7 @@ layout(push_constant) uniform Params {
     float offset;
 } p;
 
-float situ_tanh(float x) {
-    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
-}
+#include "majorana-situ.glsl"
 
 void main() {
     const uint col = gl_GlobalInvocationID.x;
@@ -29,13 +27,5 @@ void main() {
     const float gate = data_packed[src_idx];
     const float up = data_packed[src_idx + p.width];
 
-    precise float g0 = gate * p.gate_in + p.offset;
-    precise float u0 = up * p.up_in + p.offset;
-    const float g1 = situ_tanh(g0);
-    const float u1 = situ_tanh(u0);
-    precise float g2 = g1 * p.gate_out + p.offset;
-    precise float u2 = u1 * p.up_out + p.offset;
-    const float sigmoid = 1.0f / (1.0f + exp(-gate));
-    precise float act = g2 * sigmoid;
-    data_out[row * p.width + col] = act * u2;
+    data_out[row * p.width + col] = majorana_situ(gate, up, p.gate_in, p.gate_out, p.up_in, p.up_out, p.offset);
 }

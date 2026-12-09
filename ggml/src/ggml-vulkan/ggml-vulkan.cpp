@@ -3893,6 +3893,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+        const char * flag = getenv("GGML_VK_TRY_MAJORANA_SITU_Q8_1");
+        if (flag && strcmp(flag, "1") == 0 && device->architecture == AMD_RDNA3 && device->integer_dot_product) {
+            ggml_vk_create_pipeline(device, device->pipeline_majorana_situ_quantize_q8_1_x4, "majorana_situ_quantize_q8_1_x4",
+                majorana_situ_quantize_q8_1_x4_len, majorana_situ_quantize_q8_1_x4_data, "main", 2,
+                sizeof(vk_majorana_situ_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1},
+                { device->subgroup_size }, 1, true, true);
+        }
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     }
@@ -8650,16 +8657,20 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
 }
 
-static void ggml_vk_majorana_situ(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * const * nodes) {
-    const auto * packed = nodes[0]->src[0]->view_src;
-    auto * dst = nodes[8];
-    auto pipeline = ctx->device->pipeline_majorana_situ;
-    const vk_op_majorana_situ_push_constants pc = {
-        uint32_t(dst->ne[0]),
+static vk_op_majorana_situ_push_constants ggml_vk_majorana_situ_params(ggml_tensor * const * nodes, uint32_t width) {
+    return {
+        width,
         ggml_get_op_params_f32(nodes[0], 0), ggml_get_op_params_f32(nodes[5], 0),
         ggml_get_op_params_f32(nodes[2], 0), ggml_get_op_params_f32(nodes[6], 0),
         ggml_get_op_params_f32(nodes[0], 1),
     };
+}
+
+static void ggml_vk_majorana_situ(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * const * nodes) {
+    const auto * packed = nodes[0]->src[0]->view_src;
+    auto * dst = nodes[8];
+    auto pipeline = ctx->device->pipeline_majorana_situ;
+    const auto pc = ggml_vk_majorana_situ_params(nodes, uint32_t(dst->ne[0]));
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, packed), ggml_vk_tensor_subbuffer(ctx, dst)},
@@ -8836,7 +8847,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
-static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
+                                     const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+                                     ggml_tensor * const * situ = nullptr) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << ids << ", name=" << ids->name << ", type=" << ids->type << ", ne0=" << ids->ne[0] << ", ne1=" << ids->ne[1] << ", ne2=" << ids->ne[2] << ", ne3=" << ids->ne[3] << ", nb0=" << ids->nb[0] << ", nb1=" << ids->nb[1] << ", nb2=" << ids->nb[2] << ", nb3=" << ids->nb[3];
@@ -8923,6 +8936,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                         ggml_prec_get_acc(dst), true, can_quantize_y, prefer_f16_b);
 
     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1;
+    GGML_ASSERT(!situ || quantize_y);
     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
 
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
@@ -9041,7 +9055,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     GGML_ASSERT(!qy_needs_dequant || to_fp16_vk_1 != nullptr);  // NOLINT
 
     if (quantize_y) {
-        to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+        to_q8_1 = situ ? ctx->device->pipeline_majorana_situ_quantize_q8_1_x4 : ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
     }
     vk_pipeline count_experts = ctx->device->pipeline_count_experts;
 
@@ -9190,7 +9204,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
-            ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
+            if (situ) {
+                const auto * packed = situ[0]->src[0]->view_src;
+                const auto denom = to_q8_1->wg_denoms[0];
+                const vk_majorana_situ_quantize_q8_1_push_constants pc = {
+                    { uint32_t(y_ne), uint32_t(CEIL_DIV(y_ne, denom)) },
+                    ggml_vk_majorana_situ_params(situ, uint32_t(ne10 / 4)),
+                };
+                const uint32_t elements = std::min<uint64_t>(y_ne,
+                    uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[0]) * denom);
+                ggml_vk_dispatch_pipeline(ctx, subctx, to_q8_1,
+                    { ggml_vk_tensor_subbuffer(ctx, packed), ggml_vk_subbuffer(ctx, d_Y, 0) }, pc, { elements, 1, 1 });
+            } else {
+                ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
+            }
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
             ctx->prealloc_y_last_tensor_used = src1;
             ctx->prealloc_y_last_k_padded = false;
@@ -14932,7 +14959,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_SCALE:
         if (ctx->fused_majorana_situ) {
-            ggml_vk_majorana_situ(ctx, compute_ctx, cgraph->nodes + node_idx);
+            if (ctx->num_additional_fused_ops == 9) {
+                auto * down = cgraph->nodes[node_idx + 9];
+                ggml_vk_mul_mat_id_q_f16(ctx, compute_ctx, down->src[0], down->src[1], down->src[2], down, cgraph->nodes + node_idx);
+            } else {
+                ggml_vk_majorana_situ(ctx, compute_ctx, cgraph->nodes + node_idx);
+            }
         } else if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
@@ -16315,6 +16347,44 @@ static bool ggml_vk_majorana_situ_buffers(const ggml_backend_vk_context * ctx, g
         (in.buffer->buffer != out.buffer->buffer || in.offset + in.size <= out.offset || out.offset + out.size <= in.offset) &&
         std::all_of(nodes, nodes + majorana_situ_pattern.size() - 1, native);
 }
+
+static bool ggml_vk_can_fuse_majorana_situ_q8_1(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    static constexpr std::initializer_list<ggml_op> pattern = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY,
+        GGML_OP_SCALE, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_MUL_MAT_ID,
+    };
+    if (!ctx->device->pipeline_majorana_situ_quantize_q8_1_x4 ||
+            !ggml_can_fuse_subgraph(graph, i, pattern, {i + 9})) {
+        return false;
+    }
+    const auto * act = graph->nodes[i + 8];
+    const auto * down = graph->nodes[i + 9];
+    const auto * weights = down->src[0];
+    const auto * ids = down->src[2];
+    if (!weights || !ids || down->src[1] != act || down->view_src ||
+            act->ne[0] != 1152 || act->ne[1] != 8 || act->ne[2] != 1024 || act->ne[3] != 1 ||
+            weights->type != GGML_TYPE_Q4_0 || weights->ne[0] != 1152 || weights->ne[1] != 2304 ||
+            weights->ne[2] != 128 || weights->ne[3] != 1 || !ggml_is_contiguous(weights) ||
+            ids->type != GGML_TYPE_I32 || ids->ne[0] != 8 || ids->ne[1] != 1024 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_vk_src1_prec_allows_q8(down) ||
+            ggml_vk_mul_mat_b_type(ctx, weights->type, act, GGML_TYPE_F16, ggml_prec_get_acc(down), true, true, false) != GGML_TYPE_Q8_1) {
+        return false;
+    }
+    for (size_t s = 3; s < GGML_MAX_SRC; ++s) {
+        if (down->src[s]) {
+            return false;
+        }
+    }
+    const auto * packed = graph->nodes[i]->src[0]->view_src;
+    for (const auto * t : {weights, ids, down}) {
+        if (!t->data || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
+                (t != down && ggml_vk_tensors_overlap(t, down, false))) {
+            return false;
+        }
+    }
+    return !ggml_vk_tensors_overlap(packed, down, false);
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -17300,10 +17370,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_majorana_situ_enabled(ctx) && ggml_vk_can_fuse_majorana_situ(ctx, cgraph, i) &&
                        ggml_vk_majorana_situ_buffers(ctx, cgraph->nodes + i)) {
-                ctx->num_additional_fused_ops = majorana_situ_pattern.size() - 1;
+                const bool quantize = ggml_vk_can_fuse_majorana_situ_q8_1(ctx, cgraph, i);
+                ctx->num_additional_fused_ops = majorana_situ_pattern.size() - 1 + quantize;
                 ctx->fused_majorana_situ = true;
-                fusion_string = "MAJORANA_SITU";
-                std::fill_n(op_srcs_fused_elementwise, majorana_situ_pattern.size(), false);
+                fusion_string = quantize ? "MAJORANA_SITU_Q8_1" : "MAJORANA_SITU";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
                        ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
                        ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {

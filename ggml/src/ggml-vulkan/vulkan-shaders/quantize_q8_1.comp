@@ -16,9 +16,21 @@ layout (push_constant) uniform parameter
 {
     uint ne;
     uint num_blocks;
+#ifdef MAJORANA_SITU
+    uint width4;
+    float gate_in;
+    float gate_out;
+    float up_in;
+    float up_out;
+    float offset;
+#endif
 } p;
 
 #include "types.glsl"
+
+#ifdef MAJORANA_SITU
+#include "majorana-situ.glsl"
+#endif
 
 layout(constant_id = 0) const uint GROUP_SIZE = 32;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -57,7 +69,20 @@ void quantize(const uint wgid) {
 
     const uint a_idx = ib * 8 + iqs;
 
+#ifdef MAJORANA_SITU
+    vec4 vals = vec4(0.0f);
+    if (a_idx < p.ne / 4) {
+        const uint row = a_idx / p.width4;
+        const uint src_idx = a_idx + row * p.width4;
+        const vec4 gate = data_a[src_idx];
+        const vec4 up = data_a[src_idx + p.width4];
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            vals[j] = majorana_situ(gate[j], up[j], p.gate_in, p.gate_out, p.up_in, p.up_out, p.offset);
+        }
+    }
+#else
     vec4 vals = a_idx < p.ne / 4 ? data_a[a_idx] : vec4(0.0f);
+#endif
     const vec4 abs_vals = abs(vals);
 
     // Find absolute max for each block
