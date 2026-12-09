@@ -12,6 +12,29 @@ layout(push_constant) uniform Params {
     uint queries;
 } p;
 
+uint half_rte(float value) {
+    const uint bits = floatBitsToUint(value);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const uint exponent = (bits >> 23) & 0xffu;
+    const uint fraction = bits & 0x7fffffu;
+    if (exponent >= 143u) {
+        return sign | (exponent == 255u && fraction != 0u ? 0x7e00u : 0x7c00u);
+    }
+    if (exponent < 102u) {
+        return sign;
+    }
+    const bool normal = exponent >= 113u;
+    const uint shift = normal ? 13u : 126u - exponent;
+    const uint mantissa = normal ? fraction : fraction | 0x800000u;
+    const uint ties = (mantissa >> shift) & 1u;
+    const uint rounded = (mantissa + (1u << (shift - 1u)) - 1u + ties) >> shift;
+    return sign | ((normal ? (exponent - 112u) << 10 : 0u) + rounded);
+}
+
+vec2 round_operands(float a, float b) {
+    return unpackHalf2x16(half_rte(a) | (half_rte(b) << 16));
+}
+
 void main() {
     const uint e = gl_GlobalInvocationID.x;
     const uint t = gl_GlobalInvocationID.y;
@@ -25,15 +48,15 @@ void main() {
     if (p.queries == 1) {
         float sum = 0.0;
         for (uint d = 0; d < p.depth; ++d) {
-            const vec2 operands = unpackHalf2x16(packHalf2x16(vec2(states[input_base + d * p.embedding], scores[score_base + d])));
+            const vec2 operands = round_operands(states[input_base + d * p.embedding], scores[score_base + d]);
             sum = fma(operands.x, operands.y, sum);
         }
         output_data[output_base] = sum;
     } else {
         vec3 sum = vec3(0.0);
         for (uint d = 0; d < p.depth; ++d) {
-            const vec2 a = unpackHalf2x16(packHalf2x16(vec2(states[input_base + d * p.embedding], scores[score_base + d])));
-            const vec2 b = unpackHalf2x16(packHalf2x16(vec2(scores[score_base + p.depth + d], scores[score_base + 2 * p.depth + d])));
+            const vec2 a = round_operands(states[input_base + d * p.embedding], scores[score_base + d]);
+            const vec2 b = round_operands(scores[score_base + p.depth + d], scores[score_base + 2 * p.depth + d]);
             sum = fma(vec3(a.x), vec3(a.y, b), sum);
         }
         output_data[output_base] = sum.x;
