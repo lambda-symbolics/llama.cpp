@@ -30,6 +30,7 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) readonly buffer T {uint32_t first_row[];};
 
 const bool CAUSAL_THRESHOLDS = (Flags & 32768) != 0;
+const bool VALUE_PANELS = (Flags & 131072) != 0;
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
@@ -442,7 +443,10 @@ void main() {
         [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
-                if (FLIP_DIRECT) {
+                if (VALUE_PANELS) {
+                    const uint panel = (v_offset + j * 32 * HSV + t * 512 + c * 256) / 4;
+                    coopMatLoad(Vb, data_vf4, panel, 4, gl_CooperativeMatrixLayoutRowMajor);
+                } else if (FLIP_DIRECT) {
                     coopMatLoad(Vb, data_vf4, (v_offset + (j * Bc + c * 16) * v_stride) / 4 + t * 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
                 } else if (FL_VT) {
                     coopMatLoad(Vb, kvshf, fl_kvbuf + t * 16 * fl_vtstride + c * 4, fl_vtstride, gl_CooperativeMatrixLayoutColumnMajor);

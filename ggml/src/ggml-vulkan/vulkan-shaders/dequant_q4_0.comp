@@ -7,6 +7,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer A {block_q4_0 data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
+#ifdef DEQUANT_TRANSPOSE
+layout(constant_id = 0) const bool VALUE_PANELS = false;
+#endif
+
 void main() {
     const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
 
@@ -20,22 +24,26 @@ void main() {
 
     const uint q_idx = 8*il;
 #ifdef DEQUANT_TRANSPOSE
-    // Read [HS, NH, KV, NS] and write [HS, KV, NH, NS].
+    // Read [HS, NH, KV, NS] and group the output by head.
     const uint hs = p.M, nh = p.K, kv = p.stride_a;
     const uint e0 = ib * 32;
-    const uint b_idx = (e0 % hs)
-                     + ((e0 / (hs * nh)) % kv) * hs
-                     + ((e0 / hs) % nh) * (hs * kv)
-                     + (e0 / (hs * nh * kv)) * (hs * kv * nh)
-                     + q_idx;
+    const uint depth = e0 % hs;
+    const uint cell = (e0 / (hs * nh)) % kv;
+    const uint head_base = (e0 / hs) % nh * (hs * kv) + (e0 / (hs * nh * kv)) * (hs * kv * nh);
+    // Pack each 16-by-16 V fragment in one panel if the attention shader uses panels.
+    const uint b_idx = head_base + q_idx + (VALUE_PANELS
+        ? (cell / 32) * (32 * hs) + (depth / 16) * 512 + (cell % 32 / 16) * 256 + (cell % 16) * 16
+        : depth + cell * hs);
+    const uint hi_offset = VALUE_PANELS ? 512 : 16;
 #else
     const uint b_idx = 1024*i + 32*ir + q_idx;
+    const uint hi_offset = 16;
 #endif
 
     const float d = float(data_a[ib].d);
 
     [[unroll]] for (uint l = 0; l < 8; ++l) {
         data_b[b_idx + l +  0] = D_TYPE(d * ((data_a[ib].qs[q_idx + l] & 0xF) - 8.0f));
-        data_b[b_idx + l + 16] = D_TYPE(d * ((data_a[ib].qs[q_idx + l] >>  4) - 8.0f));
+        data_b[b_idx + l + hi_offset] = D_TYPE(d * ((data_a[ib].qs[q_idx + l] >> 4) - 8.0f));
     }
 }

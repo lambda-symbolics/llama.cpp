@@ -3741,6 +3741,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], "dequant_q4_0_transpose", dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    if (device->architecture == AMD_RDNA3 && device->coopmat1_fa_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_q4_0_value_panels, "dequant_q4_0_value_panels",
+                                dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {1}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -9645,6 +9649,7 @@ static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
+static constexpr uint32_t FA_FLAG_VALUE_PANELS = 131072;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -10003,6 +10008,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
     }
+    static const char * value_panels_flag = getenv("GGML_VK_TRY_MAJORANA_VALUE_PANELS");
+    const bool value_panels = value_panels_flag && strcmp(value_panels_flag, "1") == 0 && thresholds && far_bias && f32acc &&
+                              !copy_dense_kv && !compact_kv && HSV == 128 && v->type == GGML_TYPE_Q4_0 &&
+                              tuning_params.block_rows == 64 && ctx->device->pipeline_dequant_q4_0_value_panels;
+    if (value_panels) {
+        fa_pipeline_state.flags |= FA_FLAG_VALUE_PANELS;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10147,8 +10159,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
     if (trace_stage_q4 && thresholds) {
-        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
-                KV, (long long) neq1, Br, Bc, split_k);
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u value_panels=%d\n",
+                KV, (long long) neq1, Br, Bc, split_k, value_panels);
     }
 
     if (xe_fa_opt) {
@@ -10287,7 +10299,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 make_pc(HSV, (uint32_t)nev2, KV, (uint32_t)v_nel), cpy_elems((uint32_t)v_nel));
         } else {
             ggml_pipeline_request_descriptor_sets(ctx, pack_k, 1);
-            ggml_pipeline_request_descriptor_sets(ctx, pack_v, 1);
+            const vk_pipeline & value_pack = value_panels ? ctx->device->pipeline_dequant_q4_0_value_panels : pack_v;
+            ggml_pipeline_request_descriptor_sets(ctx, value_pack, 1);
             if (ctx->prealloc_x_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
@@ -10297,7 +10310,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, n_cols, n_kv_cache, (uint32_t)k_nel };
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
             { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, n_cols, n_kv_cache, (uint32_t)v_nel };
-              ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { v_buf, v_dst, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
+              ggml_vk_dispatch_pipeline(ctx, subctx, value_pack, { v_buf, v_dst, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
         }
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k_dst;
