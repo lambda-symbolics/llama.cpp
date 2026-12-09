@@ -4333,7 +4333,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 majorana_situ_data, "main", 2, sizeof(vk_op_majorana_situ_push_constants), {128, 1, 1}, {}, 1);
         }
         flag = getenv("GGML_VK_TRY_MAJORANA_DEPTH_MIX");
-        if (flag && strcmp(flag, "1") == 0) {
+        if (flag && strcmp(flag, "1") == 0 && device->fp16 && device->coopmat_support && !device->coopmat2) {
             ggml_vk_create_pipeline(device, device->pipeline_majorana_depth_mix, "majorana_depth_mix", majorana_depth_mix_len,
                 majorana_depth_mix_data, "main", 3, sizeof(vk_op_majorana_depth_mix_push_constants), {128, 1, 1}, {}, 1);
         }
@@ -16097,8 +16097,12 @@ static bool ggml_vk_can_fuse_majorana_depth_mix(const ggml_cgraph * graph, int i
             return false;
         }
     }
+    if (ggml_prec_get_src(dst, 1) != GGML_PREC_UNDEFINED) {
+        return false;
+    }
     const auto e = states->ne[0], d = states->ne[1], t = states->ne[2], q = scores->ne[1];
-    return e >= 1 && e <= 2304 && d >= 2 && d <= 5 && t >= 2 && t <= 1024 && (q == 1 || q == 3) &&
+    // Use the same F16 operands as the batched CM1 matmul. Exclude matvec shapes.
+    return e >= 128 && e <= 2304 && d >= 2 && d <= 5 && t >= 2 && t <= 1024 && (q == 1 || q == 3) &&
             copy->ne[0] == d && copy->ne[1] == e && copy->ne[2] == t &&
             scores->ne[0] == d && scores->ne[2] == t && dst->ne[0] == q && dst->ne[1] == e && dst->ne[2] == t;
 }
