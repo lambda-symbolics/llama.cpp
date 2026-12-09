@@ -7720,6 +7720,17 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
+    static const bool trace_majorana_dense = getenv("GGML_VK_TRACE_MAJORANA_DENSE_Q2_K") != nullptr;
+    if (trace_majorana_dense && src0->type == GGML_TYPE_Q2_K && ne01 == 3072 && ne11 == 1024 && ne10 == 2304) {
+        std::cerr << "ggml_vulkan: Majorana dense Q2_K pipeline=" << pipeline->name
+                  << " A=" << ggml_type_name(mmp_type_a) << " B=" << ggml_type_name(mmp_type_b)
+                  << " input=" << ggml_type_name(src1->type) << " convert_b=" << qy_needs_dequant
+                  << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]
+                  << " split_k=" << split_k << " stream_k_groups=" << stream_k_groups
+                  << " coopmat=" << ctx->device->coopmat_support << " coopmat2=" << ctx->device->coopmat2
+                  << std::endl;
+    }
+
     if (gsq_dense_896_shape && getenv("GGML_VK_TRACE_GSQ_DENSE_896_F16") != nullptr) {
         static std::once_flag trace[3][3][3];
         const int weight = src0->type == GGML_TYPE_Q4_K ? 0 : (src0->type == GGML_TYPE_Q5_K ? 1 : 2);
