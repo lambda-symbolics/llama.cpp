@@ -2996,6 +2996,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const char * flag = getenv("GGML_VK_TRY_MAJORANA_Q2_K_WEIGHT_REUSE");
             const char * ab = getenv("GGML_VK_TRY_MAJORANA_Q2_K_REUSE_AB");
             const bool reuse_ab = ab && strcmp(ab, "1") == 0;
+            const char * wide_m = getenv("GGML_VK_TRY_MAJORANA_Q2_K_BM128");
+            const bool try_bm128 = reuse_ab && wide_m && strcmp(wide_m, "1") == 0;
             if ((reuse_ab || (flag && strcmp(flag, "1") == 0)) && key.mul_mat_id && key.type_a == GGML_TYPE_Q2_K &&
                     key.type_b == GGML_TYPE_F32 && key.f16acc && device->architecture == AMD_RDNA3 &&
                     device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16) {
@@ -3014,7 +3016,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     };
                     key.majorana_weight_reuse = true;
                     const char * suffix = reuse_ab ? "_majorana_reuse_ab" : "_majorana_weight_reuse";
-                    create_mm_pipelines(key, {*medium}, name + suffix, len, data, pc_size, pc,
+                    auto tile = *medium;
+                    if (try_bm128 && tile.warptile[0] == 128 && tile.warptile[4] == 64 &&
+                            tile.warptile[5] == 32 && tile.warptile[10] == 64 &&
+                            device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+                            device->properties.limits.maxComputeWorkGroupSize[0] >= 256) {
+                        // Double the number of M waves without changing the output tile of each wave.
+                        auto wide = tile;
+                        wide.warptile[0] = 256;
+                        wide.warptile[1] = wide.wg_denoms[0] = 128;
+                        if (ggml_vk_matmul_shmem_support(device, wide.warptile, true, key.type_a)) {
+                            tile = wide;
+                            suffix = "_majorana_reuse_ab_bm128";
+                        }
+                    }
+                    create_mm_pipelines(key, {tile}, name + suffix, len, data, pc_size, pc,
                                         weight_reuse, false, true, 0, true, cm1_pin);
                 }
             }
@@ -8988,6 +9004,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             mmp_map = narrow;
         }
     }
+    // Packed reuse uses complete Q2_K blocks and has no bounds check on the M tile.
     const bool majorana_q2_shape = ctx->device->architecture == AMD_RDNA3 &&
             !qx_needs_dequant && !quantize_y && src0->type == GGML_TYPE_Q2_K && ggml_is_contiguous(src0) &&
             ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
