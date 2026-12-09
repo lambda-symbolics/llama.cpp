@@ -250,16 +250,60 @@ void compare_accumulation(ggml_backend_t backend, ggml_backend_t cpu, test_case 
         GGML_ASSERT(prec != GGML_PREC_F32 || ok);
     }
 }
+
+void check_kv_head_order(ggml_backend_t backend, FILE * baseline, bool write) {
+    for (const test_case c : {test_case{8192, 513, 19, true, GGML_PREC_F32, true},
+                              test_case{131072, 1024, 91, false, GGML_PREC_F32, true},
+                              test_case{172288, 1024, 91, false, GGML_PREC_F32, true},
+                              test_case{4096, 513, 19, true, GGML_PREC_F32, true},
+                              test_case{8192, 67, 19, true, GGML_PREC_F32, true},
+                              test_case{8191, 67, 19, false, GGML_PREC_F32}}) {
+        const auto output = run(backend, c, inputs(c), 0, true, c.causal);
+        GGML_ASSERT(output.size() == size_t(c.queries * heads * width));
+        GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
+        if (write) {
+            GGML_ASSERT(std::fwrite(output.data(), sizeof(float), output.size(), baseline) == output.size());
+        } else {
+            std::vector<float> expected(output.size());
+            GGML_ASSERT(std::fread(expected.data(), sizeof(float), expected.size(), baseline) == expected.size());
+            GGML_ASSERT(std::memcmp(output.data(), expected.data(), output.size() * sizeof(float)) == 0);
+        }
+        std::printf("KV=%d queries=%d compact=%d outputs=%zu\n", c.kv, c.queries, c.causal, output.size());
+    }
+    if (!write) {
+        GGML_ASSERT(std::fgetc(baseline) == EOF && std::feof(baseline));
+    }
+}
 } // namespace
 
 int main(int argc, char ** argv) {
-    GGML_ASSERT(argc == 2 || argc == 3);
+    GGML_ASSERT(argc >= 2 && argc <= 4);
     ggml_backend_load_all();
     const bool cpu_only = std::strcmp(argv[1], "cpu") == 0;
     auto backend = cpu_only ? ggml_backend_cpu_init() : ggml_backend_init_by_name(argv[1], nullptr);
     GGML_ASSERT(backend);
     if (cpu_only) {
         ggml_backend_cpu_set_n_threads(backend, 6);
+    }
+    if (argc == 4) {
+        const bool write = std::strcmp(argv[2], "write-kv-head-order") == 0;
+        GGML_ASSERT(!cpu_only && (write || std::strcmp(argv[2], "check-kv-head-order") == 0));
+        FILE * baseline = std::fopen(argv[3], write ? "wb" : "rb");
+        GGML_ASSERT(baseline);
+        check_kv_head_order(backend, baseline, write);
+        GGML_ASSERT(std::fclose(baseline) == 0);
+        ggml_backend_free(backend);
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[2], "time-kv-head-order") == 0) {
+        GGML_ASSERT(!cpu_only);
+        for (const int kv : {8192, 131072, 172288}) {
+            const test_case c{kv, 1024, 91, false, GGML_PREC_F32, true};
+            const auto output = run(backend, c, inputs(c), 11, true, true);
+            GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
+        }
+        ggml_backend_free(backend);
+        return 0;
     }
     const bool check_acc = argc == 3 && std::strcmp(argv[2], "check-accumulation") == 0;
     const bool time_acc = argc == 3 && std::strcmp(argv[2], "time-accumulation") == 0;
