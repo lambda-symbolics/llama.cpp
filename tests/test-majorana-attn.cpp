@@ -195,7 +195,9 @@ int main(int argc, char ** argv) {
                                    test_case{1537, 1, 23, false, GGML_PREC_F32},
                                   test_case{1537, 33, 23, true, GGML_PREC_F32},
                                   test_case{2048, 67, 19, true, GGML_PREC_F32},
-                                  test_case{4096, 256, 91, false, GGML_PREC_F32}}) {
+                                  test_case{4096, 256, 91, false, GGML_PREC_F32},
+                                  test_case{8192, 67, 19, true, GGML_PREC_F32},
+                                  test_case{8224, 67, 19, true, GGML_PREC_F32}}) {
             compare(backend, cpu, c, check_positions);
         }
         ggml_backend_free(cpu);
