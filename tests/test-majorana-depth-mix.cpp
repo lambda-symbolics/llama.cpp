@@ -108,9 +108,21 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
 
     ggml_backend_t backends[] = {backend, cpu};
     auto * sched = ggml_backend_sched_new(backends, nullptr, backend == cpu ? 1 : 2, graph_size, false, false);
+    for (auto * t : {input, query}) {
+        ggml_backend_sched_set_tensor_backend(sched, t, backend);
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * t = ggml_graph_node(graph, i);
+        if (!ggml_backend_supports_op(backend, t)) {
+            GGML_ABORT("%s does not support %s in %dx%dx%dx%d depth mixing", ggml_backend_name(backend),
+                    ggml_op_name(t->op), s.embedding, s.depth, s.queries, s.tokens);
+        }
+        ggml_backend_sched_set_tensor_backend(sched, t, backend);
+    }
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
-    for (auto * t : {states, logits, scores, transposed, mixed, downstream}) {
-        GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched, t) == backend);
+    GGML_ASSERT(ggml_backend_sched_get_n_splits(sched) == 1);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched, ggml_graph_node(graph, i)) == backend);
     }
 
     std::vector<float> state_values(ggml_nelements(input));
@@ -232,6 +244,7 @@ int main(int argc, char ** argv) {
     const auto run = [&](shape s, bool exact, bool escape = false) {
         test(backend, cpu, s, exact, escape, baseline, compare_to, stats.empty() ? nullptr : &stats.front(), time);
     };
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     if (!time) {
         for (const shape s : std::array<shape, 4>{{{137, 2, 1, 1}, {137, 4, 3, 5}, {2304, 2, 1, 67}, {2304, 4, 3, 67}}}) {
             run(s, true);
