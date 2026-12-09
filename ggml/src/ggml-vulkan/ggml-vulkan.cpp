@@ -10249,8 +10249,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
     }
     if (key_max) {
+        const struct { uint32_t tiles; } max_pc{KV / 32};
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_key_max,
-                                  { bias_idxs_buf, indices_buf }, uint32_t(KV / 32), { KV / 32, 1, 1 });
+                                  { bias_idxs_buf, indices_buf }, max_pc, { max_pc.tiles, 1, 1 });
     }
     if (use_mask_opt || key_max) {
         ggml_vk_sync_buffers(ctx, subctx);
