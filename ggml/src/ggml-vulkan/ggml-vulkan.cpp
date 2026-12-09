@@ -10301,10 +10301,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const uint32_t n_kv_cache = compact_kv ? (uint32_t)nek1 : 0;
             // n_cols = 1 keeps the cache's cell-major layout
             const uint32_t n_cols = compact_cell_major ? 1 : KV;
+            const bool time_stage = stage_q4 && ctx->stage_query_base != 0;
+            const uint32_t first = ctx->stage_query_base + 3 * ctx->stage_shapes.size();
+            auto stamp = [&](uint32_t slot) {
+                subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, first + slot);
+            };
+            if (time_stage) {
+                GGML_ASSERT(first + 2 < (uint32_t)ctx->num_queries);
+                ctx->stage_shapes.push_back({ (uint32_t)KV, (uint32_t)neq1, thresholds });
+                stamp(0);
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
             { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, n_cols, n_kv_cache, (uint32_t)k_nel };
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_k, { k_buf, k_dst, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
+            if (time_stage) {
+                stamp(1);
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
             { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, n_cols, n_kv_cache, (uint32_t)v_nel };
               ggml_vk_dispatch_pipeline(ctx, subctx, pack_v, { v_buf, v_dst, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
+            if (time_stage) {
+                stamp(2);
+            }
         }
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k_dst;
@@ -15457,6 +15475,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     if (vk_perf_logger_enabled) {
         ctx->perf_logger->print_timings(true);
     }
+    if (ctx->query_pool) {
+        ctx->device->device.destroyQueryPool(ctx->query_pool);
+    }
 }
 
 int ggml_vk_get_device_count() {
@@ -17107,14 +17128,25 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
-        // allocate/resize the query pool
-        if (ctx->num_queries < cgraph->n_nodes + 1) {
+        static const bool time_stage = getenv("GGML_VK_PERF_MAJORANA_STAGE") != nullptr;
+        const uint32_t node_queries = cgraph->n_nodes + 1;
+        ctx->stage_query_base = time_stage ? node_queries : 0;
+        ctx->stage_shapes.clear();
+        uint32_t queries = node_queries;
+        if (time_stage) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT) {
+                    queries += 3;
+                }
+            }
+        }
+        if ((uint32_t)ctx->num_queries < queries) {
             if (ctx->query_pool) {
                 ctx->device->device.destroyQueryPool(ctx->query_pool);
             }
             vk::QueryPoolCreateInfo query_create_info;
             query_create_info.queryType = vk::QueryType::eTimestamp;
-            query_create_info.queryCount = cgraph->n_nodes + 100;
+            query_create_info.queryCount = queries + 99;
             ctx->query_pool = ctx->device->device.createQueryPool(query_create_info);
             ctx->num_queries = query_create_info.queryCount;
             ctx->query_fusion_names.resize(ctx->num_queries);
@@ -17123,7 +17155,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->query_node_idx.resize(ctx->num_queries);
         }
 
-        ctx->device->device.resetQueryPool(ctx->query_pool, 0, cgraph->n_nodes+1);
+        ctx->device->device.resetQueryPool(ctx->query_pool, 0, queries);
         std::fill(ctx->query_fusion_names.begin(), ctx->query_fusion_names.end(), nullptr);
         std::fill(ctx->query_fusion_node_count.begin(), ctx->query_fusion_node_count.end(), 0);
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
@@ -17582,6 +17614,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // Get the results and pass them to the logger
         std::vector<uint64_t> timestamps(cgraph->n_nodes + 1);
         VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get timestamp results", ctx->device);
+        if (!ctx->stage_shapes.empty()) {
+            const auto count = (uint32_t)ctx->stage_shapes.size() * 3;
+            std::vector<uint64_t> stage_times(count);
+            VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, ctx->stage_query_base, count, count * sizeof(uint64_t),
+                        stage_times.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait),
+                    "get Majorana staging timestamps", ctx->device);
+            const double us_per_tick = ctx->device->properties.limits.timestampPeriod / 1000.0;
+            for (size_t i = 0; i < ctx->stage_shapes.size(); ++i) {
+                const auto & shape = ctx->stage_shapes[i];
+                const uint64_t * t = stage_times.data() + 3 * i;
+                fprintf(stderr, "Majorana staging: kv=%u queries=%u compact=%u k_us=%.3f v_us=%.3f\n",
+                        shape.kv, shape.queries, (unsigned)shape.compact, (t[1] - t[0]) * us_per_tick, (t[2] - t[1]) * us_per_tick);
+            }
+        }
         if (!vk_perf_logger_concurrent) {
             // Log each op separately
             for (int i = 1; i < ctx->query_idx; i++) {

@@ -1432,6 +1432,13 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+    struct stage_shape {
+        uint32_t kv;
+        uint32_t queries;
+        bool compact;
+    };
+    uint32_t stage_query_base {};
+    std::vector<stage_shape> stage_shapes;
 };
 
 struct ggml_backend_vk_buffer_context {
