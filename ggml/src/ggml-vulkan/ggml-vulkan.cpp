@@ -3159,6 +3159,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         if (device->coopmat_int_support && (rdna3 || rdna4)) {
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            const char * down_step4 = getenv("GGML_VK_TRY_MAJORANA_DOWN_STEP4");
+            if (rdna3 && device->properties.deviceID == 0x747e && cm1_sg == 32 &&
+                    device->mul_mat_id_m_int[GGML_TYPE_Q4_0] &&
+                    device->properties.limits.maxComputeSharedMemorySize >= 24 * 1024 &&
+                    down_step4 && strcmp(down_step4, "1") == 0) {
+                auto spec = m_warptile_mmq_cm1_int;
+                spec.push_back(4);
+                ggml_vk_create_pipeline(device, device->pipeline_majorana_down_step4, "matmul_id_subgroup_q4_0_q8_1_majorana_step4",
+                    matmul_id_subgroup_q4_0_q8_1_cm1_len, matmul_id_subgroup_q4_0_q8_1_cm1_data, "main", mul_mat_id_param_count,
+                    sizeof(vk_mat_mat_id_push_constants), m_mmq_wg_denoms, spec, 1, false, true, cm1_sg);
+            }
             cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -8963,6 +8974,17 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    const bool majorana_down = !qx_needs_dequant && src0->type == GGML_TYPE_Q4_0 && quantize_y &&
+        ne00 == 1152 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+        nei0 == 8 && nei1 == 1024 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        ne11 == 8 && ne12 == nei1 && ne13 == 1 && pipeline->wg_denoms[0] == 64 && pipeline->wg_denoms[1] == 64;
+    if (majorana_down && ctx->device->pipeline_majorana_down_step4) {
+        pipeline = ctx->device->pipeline_majorana_down_step4;
+    }
+    if (majorana_down && getenv("GGML_VK_TRACE_MAJORANA_DOWN_STEP4") != nullptr) {
+        fprintf(stderr, "ggml_vulkan: Majorana down pipeline=%s tile=64x64 step=%u\n", pipeline->name.c_str(),
+                pipeline == ctx->device->pipeline_majorana_down_step4 ? 4u : 2u);
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
