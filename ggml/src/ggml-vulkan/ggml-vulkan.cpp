@@ -16370,12 +16370,14 @@ static bool ggml_vk_can_fuse_majorana_situ_q8_1(ggml_backend_vk_context * ctx, c
             ggml_vk_mul_mat_b_type(ctx, weights->type, act, GGML_TYPE_F16, ggml_prec_get_acc(down), true, true, false) != GGML_TYPE_Q8_1) {
         return false;
     }
-    for (size_t s = 3; s < GGML_MAX_SRC; ++s) {
-        if (down->src[s]) {
-            return false;
-        }
-    }
-    const auto * packed = graph->nodes[i]->src[0]->view_src;
+    return std::all_of(down->src + 3, down->src + GGML_MAX_SRC, [](const auto * src) { return !src; });
+}
+
+static bool ggml_vk_majorana_situ_q8_1_buffers(const ggml_backend_vk_context * ctx, ggml_tensor * const * nodes) {
+    const auto * down = nodes[9];
+    const auto * weights = down->src[0];
+    const auto * ids = down->src[2];
+    const auto * packed = nodes[0]->src[0]->view_src;
     for (const auto * t : {weights, ids, down}) {
         if (!t->data || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
                 (t != down && ggml_vk_tensors_overlap(t, down, false))) {
@@ -17370,7 +17372,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_majorana_situ_enabled(ctx) && ggml_vk_can_fuse_majorana_situ(ctx, cgraph, i) &&
                        ggml_vk_majorana_situ_buffers(ctx, cgraph->nodes + i)) {
-                const bool quantize = ggml_vk_can_fuse_majorana_situ_q8_1(ctx, cgraph, i);
+                const bool quantize = ggml_vk_can_fuse_majorana_situ_q8_1(ctx, cgraph, i) &&
+                    ggml_vk_majorana_situ_q8_1_buffers(ctx, cgraph->nodes + i);
                 ctx->num_additional_fused_ops = majorana_situ_pattern.size() - 1 + quantize;
                 ctx->fused_majorana_situ = true;
                 fusion_string = quantize ? "MAJORANA_SITU_Q8_1" : "MAJORANA_SITU";
@@ -18173,10 +18176,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     if (ggml_vk_majorana_situ_enabled(ctx)) {
         for (int i = 0; i + 8 < graph->n_nodes; ++i) {
             if (ggml_vk_can_fuse_majorana_situ(ctx, graph, i)) {
-                // The shader reads both views until it has written the final MUL.
+                // Keep both views live through the last operation that can read the packed input.
                 auto nodes = graph->nodes + i;
-                params->add_alloc_dep(params->user_data, nodes[0]->src[0], nodes[8]);
-                params->add_alloc_dep(params->user_data, nodes[2]->src[0], nodes[8]);
+                const int last = ggml_vk_can_fuse_majorana_situ_q8_1(ctx, graph, i) ? 9 : 8;
+                params->add_alloc_dep(params->user_data, nodes[0]->src[0], nodes[last]);
+                params->add_alloc_dep(params->user_data, nodes[2]->src[0], nodes[last]);
                 i += 8;
             }
         }
