@@ -26,6 +26,7 @@ struct test_case {
     ggml_prec prec;
     bool causal = false;
     bool key_max_edges = false;
+    bool rescale_steps = false;
 };
 
 struct inputs {
@@ -47,6 +48,12 @@ struct inputs {
         sinks.resize(heads);
         fill(q, 1.0f);
         fill(bias, 3.0f);
+        if (c.rescale_steps) {
+            for (int t = 0; t < c.queries; ++t) {
+                std::fill_n(q.begin() + size_t(t) * heads * width, heads * width, t % 2 == 0 ? 1.0f : -1.0f);
+            }
+            std::fill(bias.begin(), bias.end(), 0.0f);
+        }
         if (c.edge) {
             fill(sinks, 4.0f);
         }
@@ -56,6 +63,13 @@ struct inputs {
         k.resize(rows * ggml_row_size(GGML_TYPE_Q8_0, width));
         v.resize(rows * ggml_row_size(GGML_TYPE_Q4_0, width));
         fill(floats, 1.0f);
+        if (c.rescale_steps) {
+            for (int col = 0; col < c.kv; ++col) {
+                const int tile = col / 32;
+                const float val = float((tile % 2 == 0 ? 1 : -1) * (tile + 1)) / 64.0f;
+                std::fill_n(floats.begin() + size_t(col) * kv_heads * width, kv_heads * width, val);
+            }
+        }
         GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), k.data(), 0, rows, width, nullptr) == k.size());
         fill(floats, 1.0f);
         GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q4_0, floats.data(), v.data(), 0, rows, width, nullptr) == v.size());
@@ -235,7 +249,7 @@ int main(int argc, char ** argv) {
     if (save_thresholds || time_thresholds) {
         GGML_ASSERT(!cpu_only);
         const std::vector<test_case> cases = save_thresholds ? std::vector<test_case>{
-            {1600, 65, 19, true, GGML_PREC_F32, true, true},
+            {1600, 65, 19, true, GGML_PREC_F32, true, true, true},
             {4096, 1024, 91, false, GGML_PREC_F32, true},
             {8192, 1024, 91, true, GGML_PREC_F32, true},
             {8192, 1003, 91, true, GGML_PREC_F32, true},
@@ -267,7 +281,7 @@ int main(int argc, char ** argv) {
         auto cpu = ggml_backend_cpu_init();
         GGML_ASSERT(cpu);
         ggml_backend_cpu_set_n_threads(cpu, 6);
-        for (const test_case c : {test_case{1600, 65, 19, true, GGML_PREC_F32, true, true},
+        for (const test_case c : {test_case{1600, 65, 19, true, GGML_PREC_F32, true, true, true},
                                   test_case{2048, 67, 19, true, GGML_PREC_F32, true},
                                   test_case{4096, 256, 91, false, GGML_PREC_F32, true},
                                   test_case{8192, 1024, 91, true, GGML_PREC_F32, true}}) {
