@@ -630,6 +630,17 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
 
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    static const bool trace_majorana_weight_reuse = getenv("GGML_VK_TRACE_MAJORANA_WEIGHT_REUSE") != nullptr;
+    if (trace_majorana_weight_reuse && spv_data == matmul_id_subgroup_quant_f32_f16acc_cm1_data &&
+            specialization_constants.size() > 12 && specialization_constants[12] == GGML_TYPE_Q2_K) {
+        std::cerr << "ggml_vulkan: Majorana weight reuse CM1 spec pipeline=" << pipeline->name << " values=";
+        for (size_t i = 0; i < specialization_constants.size(); ++i) {
+            std::cerr << (i == 0 ? "" : ",") << specialization_constants[i];
+        }
+        std::cerr << std::endl;
+    }
+#endif
     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
 
     // Patch SPIR-V to enable supported FP16 float controls, avoiding the need
@@ -2981,6 +2992,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
+
+            const char * flag = getenv("GGML_VK_TRY_MAJORANA_Q2_K_WEIGHT_REUSE");
+            if (flag && strcmp(flag, "1") == 0 && key.mul_mat_id && key.type_a == GGML_TYPE_Q2_K &&
+                    key.type_b == GGML_TYPE_F32 && key.f16acc && device->architecture == AMD_RDNA3 &&
+                    device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16) {
+                const auto medium = std::find_if(tc.begin(), tc.end(), [](const vk_tile_config & tile) {
+                    return tile.warptile[1] == 64 && tile.warptile[2] == 64 && tile.warptile[3] == 32;
+                });
+                if (medium != tc.end()) {
+                    spec_fn_t weight_reuse = [&](const std::vector<uint32_t>& wt, bool a) {
+                        auto spec = qs(wt, a);
+                        GGML_ASSERT(spec.size() == 13);
+                        spec.insert(spec.end(), {4u, 0u, 1u});
+                        return spec;
+                    };
+                    key.majorana_weight_reuse = true;
+                    create_mm_pipelines(key, {*medium}, name + "_majorana_weight_reuse", len, data, pc_size, pc,
+                                        weight_reuse, false, true, 0, true, cm1_pin);
+                }
+            }
         };
         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
@@ -7228,9 +7259,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false, bool qwen_bn16 = false) {
+        bool mul_mat_id = false, bool stream_k = false, bool qwen_bn16 = false, bool majorana_weight_reuse = false) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, qwen_bn16};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, qwen_bn16, false, majorana_weight_reuse};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -8951,6 +8982,19 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             mmp_map = narrow;
         }
     }
+    const bool majorana_q2_shape = ctx->device->architecture == AMD_RDNA3 &&
+            !qx_needs_dequant && !quantize_y && src0->type == GGML_TYPE_Q2_K && ggml_is_contiguous(src0) &&
+            ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+            nei0 == 8 && nei1 == 1024 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            src1->type == GGML_TYPE_F32 && y_kernel_type == GGML_TYPE_F32 && ne10 == ne00 &&
+            ne11 == 1 && ne12 == nei1 && ne13 == 1 && ggml_is_contiguous(src1);
+    if (majorana_q2_shape) {
+        const auto * reuse = ggml_vk_get_mul_mat_mat_pipeline_map(
+                ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, false, true);
+        if (reuse != nullptr) {
+            mmp_map = reuse;
+        }
+    }
     // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
     const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
     const bool y_needs_k_padding = ne10 != y_staged_row_stride;
@@ -8971,6 +9015,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+    static const bool trace_majorana_weight_reuse = getenv("GGML_VK_TRACE_MAJORANA_WEIGHT_REUSE") != nullptr;
+    if (trace_majorana_weight_reuse && majorana_q2_shape) {
+        std::cerr << "ggml_vulkan: Majorana weight reuse pipeline=" << pipeline->name
+                  << " tile=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1] << std::endl;
     }
     if (gsq_routed_f16_shape && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
             ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && getenv("GGML_VK_TRACE_GSQ_ROUTED_F16") != nullptr) {
