@@ -1020,6 +1020,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_majorana_situ;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows;
@@ -1415,6 +1416,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_indexer_pool_cells {};
     bool fused_hc_post_gate {};
+    bool fused_majorana_situ {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
