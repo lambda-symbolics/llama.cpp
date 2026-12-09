@@ -805,9 +805,7 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
-// hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
-// the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
-// gathered by distance lines up with the mask
+// Hybrid ISWA memory for attention bias indexed by the distance from the query to the cell.
 class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid_iswa_rel(
@@ -840,6 +838,7 @@ public:
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
     ggml_tensor * self_rel_pos_axes = nullptr; // I32 [n_kv + n_batch]
+    ggml_tensor * self_causal_thresholds = nullptr; // I32 [n_kv]
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1376,7 +1375,8 @@ struct llm_graph_context {
                     int   il,
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr,
-                   bool   bias_positions = false) const;
+                     bool   bias_positions = false,
+             ggml_tensor * causal_thresholds = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

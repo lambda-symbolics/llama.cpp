@@ -1833,7 +1833,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    const bool reused = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+    if (reused) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1873,6 +1874,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    static const bool trace_thresholds = [] {
+        const char * flag = std::getenv("LLAMA_TRACE_CAUSAL_THRESHOLDS");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (trace_thresholds) {
+        int count = 0;
+        int64_t n_kv = 0;
+        for (const auto & node : res->get_fused_nodes()) {
+            if (node.op != LLM_FUSED_OP_FLASH_ATTN || !node.tensor->src[3] || node.tensor->src[3]->type != GGML_TYPE_I32) {
+                continue;
+            }
+            const auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+            GGML_ASSERT(backend && ggml_backend_get_device(backend) == model.dev_layer(node.il));
+            n_kv = node.tensor->src[3]->ne[0];
+            ++count;
+        }
+        if (count) {
+            LLAMA_LOG_INFO("Causal thresholds scheduled: kv=%" PRId64 " queries=%u nodes=%d reused=%d\n",
+                    n_kv, ubatch.n_tokens, count, reused);
+        }
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

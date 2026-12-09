@@ -8,6 +8,7 @@
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
+#include "llama-causal-thresholds.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
@@ -1486,6 +1487,17 @@ static bool use_rel_pos_axes(const llama_cparams & cparams, const llama_ubatch &
            base->type_v() == GGML_TYPE_Q4_0;
 }
 
+static bool use_causal_thresholds(const llama_hparams & hparams, const llama_cparams & cparams, const llama_ubatch & ubatch,
+        const llama_kv_cache_context * base, uint32_t extent) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("LLAMA_TRY_CAUSAL_THRESHOLDS");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    return enabled && !hparams.use_alibi && ubatch.n_tokens <= 1024 && ubatch.pos &&
+           use_rel_pos_axes(cparams, ubatch, base, extent) &&
+           llama_causal_queries_sorted(ubatch.pos, ubatch.n_tokens, ubatch.is_pos_2d());
+}
+
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
@@ -1497,6 +1509,9 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_causal_thresholds && self_causal_thresholds->buffer) {
+        attn_ctx->get_base()->set_input_causal_thresholds(self_causal_thresholds, ubatch);
     }
 
     if (self_rel_pos->buffer) {
@@ -1544,8 +1559,6 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     const auto * attn_ctx = mctx->get_attn();
 
-    // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
-
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -1556,6 +1569,8 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
     res &= (self_rel_pos_axes != nullptr) == use_rel_pos_axes(params.cparams, params.ubatch, attn_ctx->get_base(), extent);
+    res &= (self_causal_thresholds != nullptr) == use_causal_thresholds(params.model->hparams, params.cparams,
+            params.ubatch, attn_ctx->get_base(), extent);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -3225,7 +3240,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * k_scale,
          ggml_tensor * v_scale,
-                bool   bias_positions) const {
+                 bool   bias_positions,
+         ggml_tensor * causal_thresholds) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3283,6 +3299,24 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        if (causal_thresholds && sched) {
+            GGML_ASSERT(bias_positions);
+            const auto dev = model.dev_layer(il);
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                const auto backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) != dev) {
+                    continue;
+                }
+                const auto reg = ggml_backend_dev_backend_reg(dev);
+                const auto set_thresholds = reg ? reinterpret_cast<ggml_backend_dev_set_fa_causal_thresholds_t>(
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_set_fa_causal_thresholds")) : nullptr;
+                if (set_thresholds && set_thresholds(dev, cur, causal_thresholds)) {
+                    ggml_backend_sched_set_tensor_backend(sched, cur, backend);
+                }
+                break;
+            }
+        }
 
         if (v_mla) {
 #if 0
@@ -3814,7 +3848,8 @@ static ggml_tensor * build_attn_iswa_impl(
             int       il,
         ggml_tensor * bias = nullptr,
         ggml_tensor * bias_idxs = nullptr,
-               bool   bias_positions = false) {
+                 bool   bias_positions = false,
+         ggml_tensor * causal_thresholds = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3881,7 +3916,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), bias_positions);
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), bias_positions, causal_thresholds);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4523,7 +4558,6 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp_attn = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, attn_ctx);
 
-    // dense masks: the bias is gathered by the distance to each cell of the K/V view
     {
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
@@ -4555,6 +4589,11 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp->self_rel_pos_axes = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv + ubatch.n_tokens);
         ggml_set_input(inp->self_rel_pos_axes);
         ggml_set_name(inp->self_rel_pos_axes, "attn_inp_rel_pos_axes");
+        if (use_causal_thresholds(hparams, cparams, ubatch, attn_ctx->get_base(), extent)) {
+            inp->self_causal_thresholds = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
+            ggml_set_input(inp->self_causal_thresholds);
+            ggml_set_name(inp->self_causal_thresholds, "attn_inp_causal_thresholds");
+        }
     }
 
     inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
@@ -4594,7 +4633,8 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias, bias_idxs, bias_positions);
+            sinks, nullptr, kq_scale, il, bias, bias_idxs, bias_positions,
+            bias_positions ? inp->self_causal_thresholds : nullptr);
 }
 
 void llm_graph_context::build_dense_out(

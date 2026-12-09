@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-causal-thresholds.h"
 #include "llama-relative-pos.h"
 
 #include "llama-impl.h"
@@ -2184,6 +2185,21 @@ void llama_kv_cache::set_input_relative_pos_axes(ggml_tensor * dst, const llama_
     ggml_backend_tensor_set(dst, axes.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_causal_thresholds(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(swa_type == LLAMA_SWA_TYPE_NONE && n_stream == 1 && ubatch->n_seqs_unq == 1 && !hparams.use_alibi);
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_vector(dst) && ggml_is_contiguous(dst) && dst->ne[0] == n_kv);
+    const llama_seq_id seq_id = ubatch->seq_id_unq[0];
+    if (ggml_backend_buffer_is_host(dst->buffer)) {
+        GGML_ASSERT(llama_causal_thresholds(static_cast<uint32_t *>(dst->data), v_cells.at(0), n_kv,
+                seq_id, ubatch->pos, ubatch->n_tokens, ubatch->is_pos_2d()));
+    } else {
+        std::vector<uint32_t> first(n_kv);
+        GGML_ASSERT(llama_causal_thresholds(first.data(), v_cells.at(0), n_kv,
+                seq_id, ubatch->pos, ubatch->n_tokens, ubatch->is_pos_2d()));
+        ggml_backend_tensor_set(dst, first.data(), 0, ggml_nbytes(dst));
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3302,6 +3318,10 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::set_input_relative_pos_axes(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_relative_pos_axes(dst, ubatch, get_n_kv());
+}
+
+void llama_kv_cache_context::set_input_causal_thresholds(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_causal_thresholds(dst, ubatch, get_n_kv());
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

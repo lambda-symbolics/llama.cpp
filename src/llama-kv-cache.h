@@ -260,6 +260,7 @@ public:
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_relative_pos_axes(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const;
+    void set_input_causal_thresholds(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -469,6 +470,7 @@ public:
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_relative_pos_axes(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_causal_thresholds(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
