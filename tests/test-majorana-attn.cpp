@@ -211,13 +211,42 @@ void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c, bool check
 } // namespace
 
 int main(int argc, char ** argv) {
-    GGML_ASSERT(argc == 2 || argc == 3);
+    GGML_ASSERT(argc == 2 || argc == 3 || (argc == 4 && std::strcmp(argv[2], "save-thresholds") == 0));
     ggml_backend_load_all();
     const bool cpu_only = std::strcmp(argv[1], "cpu") == 0;
     auto backend = cpu_only ? ggml_backend_cpu_init() : ggml_backend_init_by_name(argv[1], nullptr);
     GGML_ASSERT(backend);
     if (cpu_only) {
         ggml_backend_cpu_set_n_threads(backend, 6);
+    }
+    const bool save_thresholds = argc == 4;
+    const bool time_thresholds = argc == 3 && std::strcmp(argv[2], "time-thresholds") == 0;
+    if (save_thresholds || time_thresholds) {
+        GGML_ASSERT(!cpu_only);
+        const std::vector<test_case> cases = save_thresholds ? std::vector<test_case>{
+            {4096, 1024, 91, false, GGML_PREC_F32, true},
+            {8192, 1024, 91, true, GGML_PREC_F32, true},
+            {8192, 1003, 91, true, GGML_PREC_F32, true},
+            {172288, 1024, 91, false, GGML_PREC_F32, true},
+        } : std::vector<test_case>{
+            {8192, 1024, 91, false, GGML_PREC_F32, true},
+            {65536, 1024, 91, false, GGML_PREC_F32, true},
+            {172288, 1024, 91, false, GGML_PREC_F32, true},
+        };
+        FILE * file = save_thresholds ? std::fopen(argv[3], "wb") : nullptr;
+        GGML_ASSERT(!save_thresholds || file);
+        for (const test_case c : cases) {
+            const auto output = run(backend, c, inputs(c), time_thresholds ? 11 : 0, true, true);
+            GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
+            if (file) {
+                GGML_ASSERT(std::fwrite(output.data(), sizeof(float), output.size(), file) == output.size());
+            }
+        }
+        if (file) {
+            GGML_ASSERT(std::fclose(file) == 0);
+        }
+        ggml_backend_free(backend);
+        return 0;
     }
     const bool thresholds = argc == 3 && std::strcmp(argv[2], "thresholds") == 0;
     const bool reject_thresholds = argc == 3 && std::strcmp(argv[2], "reject-thresholds") == 0;
