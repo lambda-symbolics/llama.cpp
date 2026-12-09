@@ -1,0 +1,23 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+
+layout (binding = 0) readonly buffer Positions { int positions[]; };
+layout (binding = 1) writeonly buffer TileMax { int tile_max[]; };
+
+layout (push_constant) uniform Params { uint tiles; } p;
+
+void main() {
+    const uint tile = gl_WorkGroupID.x;
+    if (tile >= p.tiles) {
+        return;
+    }
+    const int pos = positions[32 * tile + gl_LocalInvocationIndex];
+    const int max_pos = subgroupMax(pos);
+    if (subgroupElect()) {
+        tile_max[tile] = max_pos;
+    }
+}

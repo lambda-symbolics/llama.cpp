@@ -183,10 +183,11 @@ int main(int argc, char ** argv) {
         ggml_backend_cpu_set_n_threads(backend, 6);
     }
     const bool time_positions = argc == 3 && std::strcmp(argv[2], "time-positions") == 0;
-    if (argc == 3 && (time_positions || std::strcmp(argv[2], "time") == 0)) {
+    const bool time_wide = argc == 3 && std::strcmp(argv[2], "time-positions-wide") == 0;
+    if (argc == 3 && (time_wide || time_positions || std::strcmp(argv[2], "time") == 0)) {
         for (const int kv : {8192, 65536, 131072, 172288}) {
-            const test_case c{kv, 256, 91, false, GGML_PREC_F32};
-            const auto output = run(backend, c, inputs(c), 7, time_positions);
+            const test_case c{kv, time_wide ? 1024 : 256, 91, false, GGML_PREC_F32};
+            const auto output = run(backend, c, inputs(c), 7, time_positions || time_wide);
             GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
         }
     } else {
@@ -201,7 +202,8 @@ int main(int argc, char ** argv) {
                                   test_case{2048, 67, 19, true, GGML_PREC_F32},
                                   test_case{4096, 256, 91, false, GGML_PREC_F32},
                                   test_case{8192, 67, 19, true, GGML_PREC_F32},
-                                  test_case{8224, 67, 19, true, GGML_PREC_F32}}) {
+                                   test_case{8224, 67, 19, true, GGML_PREC_F32},
+                                   test_case{8192, 1024, 91, true, GGML_PREC_F32}}) {
             compare(backend, cpu, c, check_positions);
         }
         ggml_backend_free(cpu);

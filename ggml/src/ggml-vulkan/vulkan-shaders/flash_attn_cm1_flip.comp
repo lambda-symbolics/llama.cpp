@@ -20,6 +20,7 @@
 #include "flash_attn_base.glsl"
 
 const bool USE_FAR_BIAS = (Flags & 4096) != 0;
+const bool USE_KEY_MAX = (Flags & 16384) != 0;
 
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
@@ -323,15 +324,20 @@ void main() {
         bool far_tile = false;
         if (USE_FAR_BIAS) {
             // If the largest key position is far from the query, all keys use the far bin.
-            const uint32_t first = j * Bc + lane;
-            int32_t max_pos = lane < 32 ? data_bias_idx[first] : int32_t(0x80000000u);
-            if (Bc == 64 && lane < 32) {
-                max_pos = max(max_pos, data_bias_idx[first + 32]);
+            int32_t max_pos;
+            if (USE_KEY_MAX) {
+                max_pos = data_kv_indices[j];
+            } else {
+                const uint32_t first = j * Bc + lane;
+                max_pos = lane < 32 ? data_bias_idx[first] : int32_t(0x80000000u);
+                if (Bc == 64 && lane < 32) {
+                    max_pos = max(max_pos, data_bias_idx[first + 32]);
+                }
+                [[unroll]] for (uint32_t gap = 16; gap > 0; gap /= 2) {
+                    max_pos = max(max_pos, subgroupShuffleXor(max_pos, gap));
+                }
+                max_pos = subgroupShuffle(max_pos, 0);
             }
-            [[unroll]] for (uint32_t gap = 16; gap > 0; gap /= 2) {
-                max_pos = max(max_pos, subgroupShuffleXor(max_pos, gap));
-            }
-            max_pos = subgroupShuffle(max_pos, 0);
             far_tile = query_pos >= max_pos && uint32_t(query_pos) - uint32_t(max_pos) >= far;
         }
         float bv[FL_CPL];
