@@ -9860,6 +9860,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (KV % tp.block_cols) == 0 && (q_stride_eff & 7) == 0 &&
                (cm2_decode_k || (k_stride & 7) == 0) && (cm2_decode_v || (v_stride & 7) == 0);
     };
+    static const char * majorana_bc64_flag = getenv("GGML_VK_TRY_MAJORANA_FLIP_BC64");
+    if (majorana_bc64_flag && strcmp(majorana_bc64_flag, "1") == 0 && stage_q4 && use_dequant_kv &&
+        f32acc && tuning_params.flip && gqa_ratio == 1 && KV >= 8192) {
+        auto wide = tuning_params;
+        wide.block_cols = 64;
+        if (fa_aligned(wide) && ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, wide, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+            tuning_params = wide;
+        }
+    }
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
 
