@@ -9862,7 +9862,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     static const char * majorana_bc64_flag = getenv("GGML_VK_TRY_MAJORANA_FLIP_BC64");
     if (majorana_bc64_flag && strcmp(majorana_bc64_flag, "1") == 0 && stage_q4 && use_dequant_kv &&
-        f32acc && tuning_params.flip && gqa_ratio == 1 && KV >= 8192) {
+        f32acc && tuning_params.flip && tuning_params.flip_direct && gqa_ratio == 1 && KV >= 8192) {
         auto wide = tuning_params;
         wide.block_cols = 64;
         if (fa_aligned(wide) && ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, wide, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
@@ -9900,7 +9900,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const char * far_bias_flag = getenv("GGML_VK_TRY_MAJORANA_FAR_BIAS");
     const bool far_bias = far_bias_flag != nullptr && strcmp(far_bias_flag, "1") == 0 &&
                           stage_q4 && use_dequant_kv && bias_positions && aligned && gqa_ratio == 1 &&
-                          tuning_params.flip && tuning_params.flip_direct && tuning_params.block_cols == 32 &&
+                          tuning_params.flip && tuning_params.flip_direct &&
+                          (tuning_params.block_cols == 32 || tuning_params.block_cols == 64) &&
                           ctx->device->subgroup_shuffle && tuning_params.subgroup_size >= 32;
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;

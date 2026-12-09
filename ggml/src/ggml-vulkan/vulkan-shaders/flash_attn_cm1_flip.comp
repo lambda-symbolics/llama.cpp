@@ -323,8 +323,12 @@ void main() {
         bool far_tile = false;
         if (USE_FAR_BIAS) {
             // If the largest key position is far from the query, all keys use the far bin.
-            int32_t max_pos = lane < Bc ? data_bias_idx[j * Bc + lane] : int32_t(0x80000000u);
-            [[unroll]] for (uint32_t gap = Bc / 2; gap > 0; gap /= 2) {
+            const uint32_t first = j * Bc + lane;
+            int32_t max_pos = lane < 32 ? data_bias_idx[first] : int32_t(0x80000000u);
+            if (Bc == 64 && lane < 32) {
+                max_pos = max(max_pos, data_bias_idx[first + 32]);
+            }
+            [[unroll]] for (uint32_t gap = 16; gap > 0; gap /= 2) {
                 max_pos = max(max_pos, subgroupShuffleXor(max_pos, gap));
             }
             max_pos = subgroupShuffle(max_pos, 0);
