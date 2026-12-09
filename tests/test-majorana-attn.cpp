@@ -261,6 +261,44 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return 0;
     }
+    if (argc == 3 && (std::strcmp(argv[2], "check-wide-thresholds") == 0 ||
+                      std::strcmp(argv[2], "time-wide-thresholds") == 0)) {
+        GGML_ASSERT(!cpu_only);
+        if (std::strcmp(argv[2], "check-wide-thresholds") == 0) {
+            auto cpu = ggml_backend_cpu_init();
+            GGML_ASSERT(cpu);
+            ggml_backend_cpu_set_n_threads(cpu, 6);
+            for (const int queries : {1024, 1025, 1152}) {
+                compare(backend, cpu, {4096, queries, 91, true, GGML_PREC_F32, true}, true);
+            }
+            ggml_backend_free(cpu);
+            const test_case deep{172288, 1152, 91, false, GGML_PREC_F32, true};
+            const inputs in(deep);
+            const auto dense = run(backend, deep, in, 0, true);
+            const auto compact = run(backend, deep, in, 0, true, true);
+            GGML_ASSERT(std::all_of(dense.begin(), dense.end(), [](float v) { return std::isfinite(v); }));
+            GGML_ASSERT(dense.size() == compact.size() &&
+                        std::memcmp(dense.data(), compact.data(), dense.size() * sizeof(float)) == 0);
+            for (const test_case c : {test_case{4096, 1153, 91, false, GGML_PREC_F32, true},
+                                      test_case{4097, 1152, 91, false, GGML_PREC_F32, true}}) {
+                const inputs fallback(c);
+                run(backend, c, fallback, 0, true, true, true);
+                const auto output = run(backend, c, fallback, 0, true);
+                GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
+            }
+            std::printf("Bitwise deep outputs: %zu\n", compact.size());
+        } else {
+            for (const int kv : {8192, 65536, 172288}) {
+                for (const int queries : {1024, 1152, 1152, 1024}) {
+                    const test_case c{kv, queries, 91, false, GGML_PREC_F32, true};
+                    const auto output = run(backend, c, inputs(c), 11, true, true);
+                    GGML_ASSERT(std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }));
+                }
+            }
+        }
+        ggml_backend_free(backend);
+        return 0;
+    }
     const bool thresholds = argc == 3 && std::strcmp(argv[2], "thresholds") == 0;
     const bool reject_thresholds = argc == 3 && std::strcmp(argv[2], "reject-thresholds") == 0;
     if (thresholds || reject_thresholds) {
