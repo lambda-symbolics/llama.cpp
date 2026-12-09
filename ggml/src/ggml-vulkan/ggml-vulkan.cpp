@@ -10299,7 +10299,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 make_pc(HSV, (uint32_t)nev2, KV, (uint32_t)v_nel), cpy_elems((uint32_t)v_nel));
         } else {
             ggml_pipeline_request_descriptor_sets(ctx, pack_k, 1);
-            const vk_pipeline & value_pack = value_panels ? ctx->device->pipeline_dequant_q4_0_value_panels : pack_v;
+            vk_pipeline & value_pack = value_panels ? ctx->device->pipeline_dequant_q4_0_value_panels : pack_v;
             ggml_pipeline_request_descriptor_sets(ctx, value_pack, 1);
             if (ctx->prealloc_x_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
