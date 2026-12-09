@@ -9911,6 +9911,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    static const char * majorana_br = getenv("GGML_VK_TRY_MAJORANA_FA_BR");
+    if (majorana_br && thresholds && stage_q4 && use_dequant_kv && aligned &&
+            tuning_params.flip_direct && tuning_params.block_cols == 32 && neq1 >= 896 && KV >= 8192) {
+        const uint32_t subgroups = strcmp(majorana_br, "32") == 0 ? 2 : strcmp(majorana_br, "128") == 0 ? 8 : 0;
+        if (subgroups != 0) {
+            auto trial = tuning_params;
+            trial.row_split = subgroups;
+            trial.block_rows = 16 * subgroups;
+            trial.workgroup_size = trial.subgroup_size * subgroups;
+            const auto & limits = ctx->device->properties.limits;
+            if (trial.workgroup_size <= limits.maxComputeWorkGroupInvocations &&
+                    trial.workgroup_size <= limits.maxComputeWorkGroupSize[0] &&
+                    CEIL_DIV(N, trial.block_rows) * workgroups_y * workgroups_z >= 2 * shader_core_count &&
+                    ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, trial, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                tuning_params = trial;
+            }
+        }
+    }
+
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
