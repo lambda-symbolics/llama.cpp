@@ -188,6 +188,24 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     return output;
 }
 
+void compare_outputs(test_case c, const std::vector<float> & actual, const std::vector<float> & expected) {
+    GGML_ASSERT(actual.size() == expected.size());
+    double sum_err = 0.0, sum_ref = 0.0;
+    float max_err = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        GGML_ASSERT(std::isfinite(actual[i]) && std::isfinite(expected[i]));
+        GGML_ASSERT(!c.edge || i >= width * heads || actual[i] == 0.0f);
+        const double err = double(actual[i]) - expected[i];
+        sum_err += err * err;
+        sum_ref += double(expected[i]) * expected[i];
+        max_err = std::max(max_err, float(std::abs(err)));
+    }
+    GGML_ASSERT(sum_ref > 0.0);
+    std::printf("KV=%d queries=%d edge=%d max error %.8g NMSE %.8g\n", c.kv, c.queries, c.edge, double(max_err), sum_err / sum_ref);
+    std::fflush(stdout);
+    GGML_ASSERT(max_err <= 0.008f && sum_err / sum_ref <= 5e-4);
+}
+
 void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c, bool check_positions, bool reject_thresholds = false) {
     inputs in(c);
     const auto actual = run(backend, c, in, 0);
@@ -204,20 +222,7 @@ void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c, bool check
         GGML_ASSERT(std::memcmp(actual.data(), packed.data(), actual.size() * sizeof(float)) == 0);
         GGML_ASSERT(std::memcmp(expected.data(), packed_cpu.data(), expected.size() * sizeof(float)) == 0);
     }
-    double sum_err = 0.0, sum_ref = 0.0;
-    float max_err = 0.0f;
-    for (size_t i = 0; i < actual.size(); ++i) {
-        GGML_ASSERT(std::isfinite(actual[i]) && std::isfinite(expected[i]));
-        GGML_ASSERT(!c.edge || i >= width * heads || actual[i] == 0.0f);
-        const double err = double(actual[i]) - expected[i];
-        sum_err += err * err;
-        sum_ref += double(expected[i]) * expected[i];
-        max_err = std::max(max_err, float(std::abs(err)));
-    }
-    GGML_ASSERT(sum_ref > 0.0);
-    std::printf("KV=%d queries=%d edge=%d max error %.8g NMSE %.8g\n", c.kv, c.queries, c.edge, double(max_err), sum_err / sum_ref);
-    std::fflush(stdout);
-    GGML_ASSERT(max_err <= 0.008f && sum_err / sum_ref <= 5e-4);
+    compare_outputs(c, actual, expected);
 }
 } // namespace
 
@@ -258,6 +263,23 @@ int main(int argc, char ** argv) {
         if (file) {
             GGML_ASSERT(std::fclose(file) == 0);
         }
+        ggml_backend_free(backend);
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[2], "check-split-k") == 0) {
+        GGML_ASSERT(!cpu_only);
+        auto cpu = ggml_backend_cpu_init();
+        GGML_ASSERT(cpu);
+        ggml_backend_cpu_set_n_threads(cpu, 6);
+        for (const test_case c : {test_case{8192, 257, 91, true, GGML_PREC_F32, true},
+                                  test_case{8224, 256, 91, false, GGML_PREC_F32, true},
+                                  test_case{4096, 256, 91, false, GGML_PREC_F32, true}}) {
+            const inputs in(c);
+            const auto actual = run(backend, c, in, 0, true, true);
+            const auto expected = run(cpu, c, in, 0, true);
+            compare_outputs(c, actual, expected);
+        }
+        ggml_backend_free(cpu);
         ggml_backend_free(backend);
         return 0;
     }

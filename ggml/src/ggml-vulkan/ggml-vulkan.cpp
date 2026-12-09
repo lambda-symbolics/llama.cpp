@@ -10197,6 +10197,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    static const char * majorana_split_k = getenv("GGML_VK_TRY_MAJORANA_SPLIT_K");
+    if (majorana_split_k && strcmp(majorana_split_k, "2") == 0 && far_epilogue &&
+        tuning_params.path == FA_COOPMAT1 && Br == 64 && Bc == 32 && fa_pipeline_state.subgroup_size == 64 &&
+        N >= 256 && KV >= 8192 && split_k == 1) {
+        split_k = 2;
+    }
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
