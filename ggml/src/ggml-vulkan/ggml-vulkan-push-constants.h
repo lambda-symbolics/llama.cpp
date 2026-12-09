@@ -49,6 +49,10 @@ struct vk_op_majorana_situ_push_constants {
     uint32_t width;
     float gate_in, gate_out, up_in, up_out, offset;
 };
+
+struct vk_op_majorana_depth_mix_push_constants {
+    uint32_t embedding, depth, queries;
+};
 struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
     uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;

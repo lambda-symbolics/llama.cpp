@@ -4332,6 +4332,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_majorana_situ, "majorana_situ", majorana_situ_len,
                 majorana_situ_data, "main", 2, sizeof(vk_op_majorana_situ_push_constants), {128, 1, 1}, {}, 1);
         }
+        flag = getenv("GGML_VK_TRY_MAJORANA_DEPTH_MIX");
+        if (flag && strcmp(flag, "1") == 0) {
+            ggml_vk_create_pipeline(device, device->pipeline_majorana_depth_mix, "majorana_depth_mix", majorana_depth_mix_len,
+                majorana_depth_mix_data, "main", 3, sizeof(vk_op_majorana_depth_mix_push_constants), {128, 1, 1}, {}, 1);
+        }
     }
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -8653,6 +8658,20 @@ static void ggml_vk_majorana_situ(ggml_backend_vk_context * ctx, vk_context & su
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, packed), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {pc.width, uint32_t(ggml_nrows(dst)), 1});
+}
+
+static void ggml_vk_majorana_depth_mix(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * const * nodes) {
+    const auto * states = nodes[0]->src[0]->src[0];
+    const auto * scores = nodes[1]->src[0];
+    auto * dst = nodes[1];
+    auto pipeline = ctx->device->pipeline_majorana_depth_mix;
+    const vk_op_majorana_depth_mix_push_constants pc = {
+        uint32_t(states->ne[0]), uint32_t(states->ne[1]), uint32_t(scores->ne[1]),
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {ggml_vk_tensor_subbuffer(ctx, states), ggml_vk_tensor_subbuffer(ctx, scores), ggml_vk_tensor_subbuffer(ctx, dst)},
+        pc, {pc.embedding, uint32_t(states->ne[2]), 1});
 }
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * mask   = dst->src[0];
@@ -14941,8 +14960,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_roll(ctx, compute_ctx, src0, node);
 
         break;
-    case GGML_OP_CPY:
     case GGML_OP_CONT:
+        if (ctx->fused_majorana_depth_mix) {
+            ggml_vk_majorana_depth_mix(ctx, compute_ctx, cgraph->nodes + node_idx);
+        } else {
+            ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        }
+        break;
+    case GGML_OP_CPY:
     case GGML_OP_DUP:
         ggml_vk_cpy(ctx, compute_ctx, src0, node);
 
@@ -16031,6 +16056,69 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
+static constexpr std::initializer_list<ggml_op> majorana_depth_mix_pattern = {GGML_OP_CONT, GGML_OP_MUL_MAT};
+static constexpr std::initializer_list<ggml_op> majorana_depth_mix_order = {GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT};
+
+static bool ggml_vk_majorana_depth_mix_enabled(const ggml_backend_vk_context * ctx) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED(ctx);
+    return false;
+#else
+    return ctx->device->pipeline_majorana_depth_mix && !ctx->device->disable_fusion && !ctx->device->disable_graph_optimize;
+#endif
+}
+
+static bool ggml_vk_can_fuse_majorana_depth_mix(const ggml_cgraph * graph, int i) {
+    if (!ggml_can_fuse_subgraph(graph, i, majorana_depth_mix_pattern, {i + 1})) {
+        return false;
+    }
+    const auto * copy = graph->nodes[i];
+    const auto * dst = graph->nodes[i + 1];
+    const auto * transposed = copy->src[0];
+    const auto * scores = dst->src[0];
+    if (dst->src[1] != copy || !scores || scores->op != GGML_OP_SOFT_MAX ||
+            !transposed || transposed->op != GGML_OP_TRANSPOSE || !transposed->src[0]) {
+        return false;
+    }
+    const auto * states = transposed->src[0];
+    for (const auto * t : {states, scores, copy, dst}) {
+        if (t->type != GGML_TYPE_F32 || t->view_src || t->ne[3] != 1 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    if (transposed->type != GGML_TYPE_F32 || transposed->view_src != states || transposed->view_offs != 0 ||
+            transposed->nb[0] != states->nb[1] || transposed->nb[1] != states->nb[0] ||
+            transposed->nb[2] != states->nb[2] || transposed->nb[3] != states->nb[3] ||
+            !ggml_are_same_shape(transposed, copy)) {
+        return false;
+    }
+    for (int j = 2; j < GGML_MAX_SRC; ++j) {
+        if (dst->src[j]) {
+            return false;
+        }
+    }
+    const auto e = states->ne[0], d = states->ne[1], t = states->ne[2], q = scores->ne[1];
+    return e >= 1 && e <= 2304 && d >= 2 && d <= 5 && t >= 2 && t <= 1024 && (q == 1 || q == 3) &&
+            copy->ne[0] == d && copy->ne[1] == e && copy->ne[2] == t &&
+            scores->ne[0] == d && scores->ne[2] == t && dst->ne[0] == q && dst->ne[1] == e && dst->ne[2] == t;
+}
+
+static bool ggml_vk_majorana_depth_mix_buffers(const ggml_backend_vk_context * ctx, ggml_tensor * const * nodes) {
+    const auto * states = nodes[0]->src[0]->src[0];
+    const auto * scores = nodes[1]->src[0];
+    const auto * dst = nodes[1];
+    for (const auto * t : {states, scores, dst}) {
+        if (!t->data || !t->buffer || t->buffer->buft != &ctx->device->buffer_type || get_misalign_bytes(ctx, t) != 0) {
+            return false;
+        }
+        const auto sub = ggml_vk_tensor_subbuffer(ctx, t);
+        if (sub.offset > sub.buffer->size || sub.size > sub.buffer->size - sub.offset ||
+                sub.size > ctx->device->properties.limits.maxStorageBufferRange) {
+            return false;
+        }
+    }
+    return !ggml_vk_tensors_overlap(states, dst, false) && !ggml_vk_tensors_overlap(scores, dst, false);
+}
 static constexpr std::initializer_list<ggml_op> majorana_situ_pattern = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY,
     GGML_OP_SCALE, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_MUL,
@@ -17039,6 +17127,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_indexer_pool_cells = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_majorana_situ = false;
+        ctx->fused_majorana_depth_mix = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -17095,6 +17184,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (ggml_vk_majorana_depth_mix_enabled(ctx) && ggml_vk_can_fuse_majorana_depth_mix(cgraph, i) &&
+                       ggml_vk_majorana_depth_mix_buffers(ctx, cgraph->nodes + i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_majorana_depth_mix = true;
+                fusion_string = "MAJORANA_DEPTH_MIX";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_majorana_situ_enabled(ctx) && ggml_vk_can_fuse_majorana_situ(ctx, cgraph, i) &&
                        ggml_vk_majorana_situ_buffers(ctx, cgraph->nodes + i)) {
                 ctx->num_additional_fused_ops = majorana_situ_pattern.size() - 1;
@@ -17297,6 +17392,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_indexer_pool_cells = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_majorana_situ = false;
+                ctx->fused_majorana_depth_mix = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17569,6 +17665,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
 
+        const auto depth_mix_at = [&](int start) {
+            return ggml_vk_majorana_depth_mix_enabled(ctx) && start >= first_unused &&
+                    match_pattern(majorana_depth_mix_order, start) &&
+                    graph->nodes[start + 1]->src[0] == graph->nodes[start] &&
+                    ggml_vk_can_fuse_majorana_depth_mix(graph, start + 1);
+        };
+        if (depth_mix_at(first_unused)) {
+            keep_pattern(majorana_depth_mix_order);
+            continue;
+        }
         // First, grab the next unused node.
         current_set.push_back(first_unused);
 
@@ -17603,6 +17709,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
+                depth_mix_at(j - 1) || depth_mix_at(j - 2) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
@@ -17762,6 +17869,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (!is_empty(graph->nodes[j])) {
                     continue;
                 }
+                if (depth_mix_at(j)) {
+                    continue;
+                }
                 bool ok = true;
                 for (int c = first_unused; c < j; ++c) {
                     bool c_in_current_set = std::find(current_set.begin(), current_set.end(), c) != current_set.end();
@@ -17836,6 +17946,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
     }
 
+    if (ggml_vk_majorana_depth_mix_enabled(ctx)) {
+        for (int i = 0; i + 1 < graph->n_nodes; ++i) {
+            if (ggml_vk_can_fuse_majorana_depth_mix(graph, i)) {
+                // The shader reads the original states at the final matmul.
+                params->add_alloc_dep(params->user_data, graph->nodes[i]->src[0]->src[0], graph->nodes[i + 1]);
+                ++i;
+            }
+        }
+    }
     if (ggml_vk_majorana_situ_enabled(ctx)) {
         for (int i = 0; i + 8 < graph->n_nodes; ++i) {
             if (ggml_vk_can_fuse_majorana_situ(ctx, graph, i)) {

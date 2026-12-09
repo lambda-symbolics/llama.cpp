@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer States { float states[]; };
+layout(binding = 1) readonly buffer Scores { float scores[]; };
+layout(binding = 2) writeonly buffer Output { float output_data[]; };
+
+layout(push_constant) uniform Params {
+    uint embedding;
+    uint depth;
+    uint queries;
+} p;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint t = gl_GlobalInvocationID.y;
+    if (e >= p.embedding) {
+        return;
+    }
+
+    const uint input_base = e + p.embedding * p.depth * t;
+    const uint score_base = p.depth * p.queries * t;
+    const uint output_base = p.queries * (e + p.embedding * t);
+    if (p.queries == 1) {
+        float sum = 0.0;
+        for (uint d = 0; d < p.depth; ++d) {
+            sum = fma(states[input_base + d * p.embedding], scores[score_base + d], sum);
+        }
+        output_data[output_base] = sum;
+    } else {
+        vec3 sum = vec3(0.0);
+        for (uint d = 0; d < p.depth; ++d) {
+            const vec3 w = vec3(scores[score_base + d], scores[score_base + p.depth + d], scores[score_base + 2 * p.depth + d]);
+            sum = fma(vec3(states[input_base + d * p.embedding]), w, sum);
+        }
+        output_data[output_base] = sum.x;
+        output_data[output_base + 1] = sum.y;
+        output_data[output_base + 2] = sum.z;
+    }
+}
