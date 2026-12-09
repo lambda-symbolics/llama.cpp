@@ -9601,6 +9601,7 @@ static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
+static constexpr uint32_t FA_FLAG_V_LOOKAHEAD = 65536;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -9959,6 +9960,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
     }
+    static const char * v_lookahead_flag = getenv("GGML_VK_TRY_MAJORANA_V_LOOKAHEAD");
+    const bool v_lookahead = v_lookahead_flag != nullptr && strcmp(v_lookahead_flag, "1") == 0 &&
+                             far_bias && thresholds && f32acc && HSK == 128 && HSV == 128 &&
+                             tuning_params.block_rows == 64 && neq1 >= 64 && KV >= 8192;
+    if (v_lookahead) {
+        fa_pipeline_state.flags |= FA_FLAG_V_LOOKAHEAD;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10105,6 +10113,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (trace_stage_q4 && thresholds) {
         fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
                 KV, (long long) neq1, Br, Bc, split_k);
+        if (v_lookahead) {
+            fprintf(stderr, "Vulkan V lookahead: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
+                    KV, (long long) neq1, Br, Bc, split_k);
+        }
     }
 
     if (xe_fa_opt) {

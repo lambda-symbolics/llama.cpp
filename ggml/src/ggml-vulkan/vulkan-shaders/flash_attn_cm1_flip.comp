@@ -20,6 +20,7 @@
 #include "flash_attn_base.glsl"
 
 const bool USE_FAR_BIAS = (Flags & 4096) != 0;
+const bool V_LOOKAHEAD = FLIP_DIRECT && (Flags & 65536) != 0;
 
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
@@ -371,6 +372,14 @@ void main() {
             }
         }
 
+        // Load the first two V fragments before softmax so the loads can overlap it.
+        coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> first_v[Bc / 16];
+        if (V_LOOKAHEAD) {
+            [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
+                coopMatLoad(first_v[c], data_vf4, (v_offset + (j * Bc + c * 16) * v_stride) / 4,
+                            v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
         fl_sg_barrier();
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             coopMatStore(Sacc[c], sshf, ss_base + c * 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
@@ -442,7 +451,9 @@ void main() {
         [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
-                if (FLIP_DIRECT) {
+                if (V_LOOKAHEAD && t == 0) {
+                    Vb = first_v[c];
+                } else if (FLIP_DIRECT) {
                     coopMatLoad(Vb, data_vf4, (v_offset + (j * Bc + c * 16) * v_stride) / 4 + t * 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
                 } else if (FL_VT) {
                     coopMatLoad(Vb, kvshf, fl_kvbuf + t * 16 * fl_vtstride + c * 4, fl_vtstride, gl_CooperativeMatrixLayoutColumnMajor);
