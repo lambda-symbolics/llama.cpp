@@ -229,10 +229,16 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
+    if (dynamic) {
+        ggml_set_name(x, "inkling2_dyn_conv_concat");
+    }
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    if (dynamic) {
+        ggml_set_name(out, "inkling2_dyn_conv_ssm");
+    }
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -245,15 +251,22 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
             ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
 
             window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            ggml_set_name(window, "inkling2_dyn_conv_lag_cont");
             window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
 
-            ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
+            ggml_tensor * term = ggml_mul(ctx0, window, tap);
+            ggml_set_name(term, "inkling2_dyn_conv_lag_mul");
+            term = ggml_reshape_2d(ctx0, term, n_channels, n_tokens);
 
             out = ggml_add(ctx0, out, term);
+            ggml_set_name(out, "inkling2_dyn_conv_lag_add");
         }
     }
 
     out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    if (dynamic) {
+        ggml_set_name(out, "inkling2_dyn_conv_scale");
+    }
     ggml_build_forward_expand(gf, out);
 
     return out;

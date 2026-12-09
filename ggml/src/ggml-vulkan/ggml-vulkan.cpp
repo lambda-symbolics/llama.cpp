@@ -19693,6 +19693,25 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
     if (fusion_name) {
         fusion_str = fusion_name + std::string(" ");
     }
+    static constexpr struct {
+        ggml_op op;
+        const char * name;
+    } dyn_conv_tags[] = {
+        { GGML_OP_CONCAT,   "inkling2_dyn_conv_concat" },
+        { GGML_OP_SSM_CONV, "inkling2_dyn_conv_ssm" },
+        { GGML_OP_CONT,     "inkling2_dyn_conv_lag_cont" },
+        { GGML_OP_MUL,      "inkling2_dyn_conv_lag_mul" },
+        { GGML_OP_ADD,      "inkling2_dyn_conv_lag_add" },
+        { GGML_OP_SCALE,    "inkling2_dyn_conv_scale" },
+    };
+    for (const auto & tag : dyn_conv_tags) {
+        if (node->op == tag.op && strcmp(node->name, tag.name) == 0) {
+            std::stringstream name;
+            name << fusion_str << tag.name << " (" << node->ne[0] << "," << node->ne[1] << ","
+                 << node->ne[2] << "," << node->ne[3] << ")";
+            return name.str();
+        }
+    }
     if (node->op == GGML_OP_UNARY) {
         return fusion_str + ggml_unary_op_name(ggml_get_unary_op(node));
     }
