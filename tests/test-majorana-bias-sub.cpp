@@ -18,7 +18,7 @@ constexpr int heads = 24;
 constexpr int tokens = 1024;
 
 enum class graph_order { sink_first, bias_first };
-enum class check_kind { normal, escape, wrong_shape, misaligned };
+enum class check_kind { normal, escape, wrong_shape, strided_sink };
 
 struct fusion_stats {
     void * info = nullptr;
@@ -74,7 +74,7 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
         FILE * write, FILE * read, const fusion_stats * stats) {
     constexpr int graph_size = 64;
     const int bins = kind == check_kind::wrong_shape ? 1024 : 1025;
-    const bool misaligned = kind == check_kind::misaligned;
+    const bool strided = kind == check_kind::strided_sink;
     auto * ctx = ggml_init({graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true});
     GGML_ASSERT(ctx);
     auto * graph = ggml_new_graph_custom(ctx, graph_size, false);
@@ -84,9 +84,9 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
     auto * sink_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, tokens);
     auto * mm = ggml_mul_mat(ctx, ggml_pad(ctx, weights, 0, 1, 0, 0), query);
     auto * sink_mm = ggml_mul_mat(ctx, sink_weights, sink_input);
-    auto * offset_input = misaligned ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads * tokens + 1) : nullptr;
-    auto * sinks = misaligned ? ggml_view_3d(ctx, offset_input, 1, heads, tokens, sizeof(float),
-            heads * sizeof(float), sizeof(float)) : ggml_reshape_3d(ctx, sink_mm, 1, heads, tokens);
+    auto * strided_input = strided ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * heads * tokens) : nullptr;
+    auto * sinks = strided ? ggml_view_3d(ctx, strided_input, 1, heads, tokens, 2 * sizeof(float),
+            2 * heads * sizeof(float), 0) : ggml_reshape_3d(ctx, sink_mm, 1, heads, tokens);
     auto * bias = ggml_sub(ctx, mm, sinks);
     auto * consumed = time ? nullptr : ggml_scale(ctx, bias, -0.5f);
     ggml_set_output(bias);
@@ -96,14 +96,14 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
     if (kind == check_kind::escape) {
         ggml_set_output(mm);
     }
-    if (order == graph_order::sink_first && !misaligned) {
+    if (order == graph_order::sink_first && !strided) {
         ggml_build_forward_expand(graph, sinks);
     }
     ggml_build_forward_expand(graph, consumed ? consumed : bias);
 
     ggml_backend_t backends[] = {backend, cpu};
     auto * sched = ggml_backend_sched_new(backends, nullptr, backend == cpu ? 1 : 2, graph_size, false, false);
-    for (auto * input : {weights, query, misaligned ? offset_input : sink_weights, misaligned ? offset_input : sink_input}) {
+    for (auto * input : {weights, query, strided ? strided_input : sink_weights, strided ? strided_input : sink_input}) {
         ggml_set_input(input);
         ggml_backend_sched_set_tensor_backend(sched, input, backend);
     }
@@ -122,7 +122,7 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
     const auto sample = [&]() { return float(int(rng() % 16385) - 8192) * (1.0f / 8192.0f); };
     std::vector<float> a(ggml_nelements(weights)), b(ggml_nelements(query));
     std::vector<float> sw(ggml_nelements(sink_weights)), si(ggml_nelements(sink_input));
-    std::vector<float> sink_values(heads * tokens + 1);
+    std::vector<float> sink_values(heads * tokens);
     std::generate(a.begin(), a.end(), sample);
     std::generate(b.begin(), b.end(), sample);
     for (int h = 0; h < heads; ++h) {
@@ -131,7 +131,7 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
     for (int t = 0; t < tokens; ++t) {
         si[t * k] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(sample()));
         for (int h = 0; h < heads; ++h) {
-            sink_values[1 + t * heads + h] = sw[h * k] * si[t * k];
+            sink_values[t * heads + h] = sw[h * k] * si[t * k];
         }
     }
     const auto upload = [&](ggml_tensor * tensor, const std::vector<float> & data) {
@@ -139,8 +139,12 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
     };
     upload(weights, a);
     upload(query, b);
-    if (misaligned) {
-        upload(offset_input, sink_values);
+    if (strided) {
+        std::vector<float> data(2 * sink_values.size(), 7.0f);
+        for (size_t i = 0; i < sink_values.size(); ++i) {
+            data[2 * i] = sink_values[i];
+        }
+        upload(strided_input, data);
     } else {
         upload(sink_weights, sw);
         upload(sink_input, si);
@@ -185,7 +189,7 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, graph_order order, check_k
                             sum += double(half(a[bin * k + d])) * half(b[row * k + d]);
                         }
                     }
-                    const double error = std::abs(output[row * bins + bin] - (float(sum) - sink_values[row + 1]));
+                    const double error = std::abs(output[row * bins + bin] - (float(sum) - sink_values[row]));
                     GGML_ASSERT(error <= 0.000004);
                     max_abs = std::max(max_abs, error);
                 }
@@ -238,7 +242,7 @@ int main(int argc, char ** argv) {
         test(backend, cpu, order, check_kind::normal, time, out, in, stats.empty() ? nullptr : &stats.front());
     }
     if (write || read) {
-        for (const auto kind : {check_kind::escape, check_kind::wrong_shape, check_kind::misaligned}) {
+        for (const auto kind : {check_kind::escape, check_kind::wrong_shape, check_kind::strided_sink}) {
             test(backend, cpu, graph_order::bias_first, kind, false, out, in, &stats.front());
         }
     }
