@@ -214,6 +214,7 @@ layout(constant_id = 15) const bool stream_k = false;
 #endif
 #if defined(COOPMAT) && defined(MULMAT_QUANT) && defined(MUL_MAT_ID)
 layout(constant_id = 15) const bool MAJORANA_WEIGHT_REUSE = false;
+layout(constant_id = 16) const bool MAJORANA_ACTIVATION_REUSE = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
@@ -465,6 +466,29 @@ void main() {
         if (warp_c < required_warp_c) {
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
+#if defined(MULMAT_QUANT) && defined(MUL_MAT_ID)
+            if (MAJORANA_ACTIVATION_REUSE) {
+                coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> b_frag[cms_per_col];
+                const uint cols = min(cms_per_col, (_ne1 - warp_c * WN + TN - 1) / TN);
+                [[unroll]] for (uint c = 0; c < cms_per_col; ++c) {
+                    if (c < cols) {
+                        coopMatLoad(b_frag[c], buf_b, (warp_c * WN + c * TN) * SHMEM_STRIDE + i / 2,
+                                    SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                }
+                [[unroll]] for (uint r = 0; r < cms_per_row; ++r) {
+                    coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + r * TM, i / 2),
+                                a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint c = 0; c < cms_per_col; ++c) {
+                        if (c < cols) {
+                            const uint fragment = c * cms_per_row + r;
+                            sums[fragment] = coopMatMulAdd(cache_a, b_frag[c], sums[fragment]);
+                        }
+                    }
+                }
+                continue;
+            }
+#endif
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                 // Load from shared into cache
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);

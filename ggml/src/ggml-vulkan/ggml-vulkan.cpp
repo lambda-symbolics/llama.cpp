@@ -2994,7 +2994,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
 
             const char * flag = getenv("GGML_VK_TRY_MAJORANA_Q2_K_WEIGHT_REUSE");
-            if (flag && strcmp(flag, "1") == 0 && key.mul_mat_id && key.type_a == GGML_TYPE_Q2_K &&
+            const char * ab = getenv("GGML_VK_TRY_MAJORANA_Q2_K_REUSE_AB");
+            const bool reuse_ab = ab && strcmp(ab, "1") == 0;
+            if ((reuse_ab || (flag && strcmp(flag, "1") == 0)) && key.mul_mat_id && key.type_a == GGML_TYPE_Q2_K &&
                     key.type_b == GGML_TYPE_F32 && key.f16acc && device->architecture == AMD_RDNA3 &&
                     device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16) {
                 const auto medium = std::find_if(tc.begin(), tc.end(), [](const vk_tile_config & tile) {
@@ -3005,10 +3007,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         auto spec = qs(wt, a);
                         GGML_ASSERT(spec.size() == 13);
                         spec.insert(spec.end(), {4u, 0u, 1u});
+                        if (reuse_ab) {
+                            spec.push_back(1u);
+                        }
                         return spec;
                     };
                     key.majorana_weight_reuse = true;
-                    create_mm_pipelines(key, {*medium}, name + "_majorana_weight_reuse", len, data, pc_size, pc,
+                    const char * suffix = reuse_ab ? "_majorana_reuse_ab" : "_majorana_weight_reuse";
+                    create_mm_pipelines(key, {*medium}, name + suffix, len, data, pc_size, pc,
                                         weight_reuse, false, true, 0, true, cm1_pin);
                 }
             }
