@@ -9674,7 +9674,7 @@ static bool vk_fa_supports_thresholds(const vk_device & device, const ggml_tenso
             (device->subgroup_size != 32 && device->subgroup_size != 64) || device->coopmat2 ||
             op->src[5] || ggml_get_op_params_i32(op, 4) != 0 || ggml_get_op_params_f32(op, 1) != 0.0f ||
             !ggml_flash_attn_ext_bias_has_positions(op) || op->src[6]->ne[0] != 1025 ||
-            q->ne[0] != 128 || q->ne[1] < 64 || q->ne[1] > 1024 || q->ne[2] != 24 || q->ne[3] != 1 ||
+            q->ne[0] != 128 || q->ne[1] < 64 || q->ne[1] > 1152 || q->ne[2] != 24 || q->ne[3] != 1 ||
             q->type != GGML_TYPE_F32 || q->nb[0] != sizeof(float) || q->nb[1] % (8 * sizeof(float)) != 0 ||
             k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q4_0 ||
             k->ne[0] != 128 || v->ne[0] != 128 || k->ne[2] != 8 || v->ne[2] != 8 || k->ne[3] != 1 || v->ne[3] != 1 ||

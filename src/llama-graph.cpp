@@ -1493,7 +1493,7 @@ static bool use_causal_thresholds(const llama_hparams & hparams, const llama_cpa
         const char * flag = std::getenv("LLAMA_TRY_CAUSAL_THRESHOLDS");
         return flag && std::strcmp(flag, "1") == 0;
     }();
-    return enabled && !hparams.use_alibi && ubatch.n_tokens <= 1024 && ubatch.pos &&
+    return enabled && !hparams.use_alibi && ubatch.n_tokens <= 1152 && ubatch.pos &&
            use_rel_pos_axes(cparams, ubatch, base, extent) &&
            llama_causal_queries_sorted(ubatch.pos, ubatch.n_tokens, ubatch.is_pos_2d());
 }
