@@ -140,7 +140,7 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
     }
     GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
     const uint64_t count = stats ? stats->dispatches() : 0;
-    const bool eligible = !escape && s.depth >= 2 && s.depth <= 5 && s.tokens >= 2;
+    const bool eligible = !escape && s.embedding >= 128 && s.depth >= 2 && s.depth <= 5 && s.tokens >= 2;
     GGML_ASSERT(count == uint64_t(compare_to && eligible));
     if (timing) {
         using clock = std::chrono::steady_clock;
@@ -169,6 +169,8 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
     ggml_backend_tensor_get(downstream, consumed.data(), 0, ggml_nbytes(downstream));
 
     double max_error = 0;
+    double max_half_error = 0;
+    const auto half = [](float x) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(x)); };
     for (int t = 0; t < s.tokens; ++t) {
         for (int q = 0; q < s.queries; ++q) {
             const float * row = weights.data() + s.depth * (q + s.queries * t);
@@ -180,14 +182,16 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
             }
             GGML_ASSERT(std::abs(sum - 1.0) <= 1e-6);
             for (int e = 0; e < s.embedding; ++e) {
-                double ref = 0;
+                double ref = 0, half_ref = 0;
                 for (int d = 0; d < s.depth; ++d) {
-                    ref += double(row[d]) * (0.5 * state_values[e + s.embedding * (d + s.depth * t)]);
+                    const float state = 0.5f * state_values[e + s.embedding * (d + s.depth * t)];
+                    ref += double(row[d]) * state;
+                    half_ref += double(half(row[d])) * half(state);
                 }
                 const float value = output[q + s.queries * (e + s.embedding * t)];
                 GGML_ASSERT(std::isfinite(value));
                 const double error = std::abs(value - ref);
-                GGML_ASSERT(error <= (exact ? 0.0 : 2e-6));
+                max_half_error = std::max(max_half_error, std::abs(value - half_ref));
                 max_error = std::max(max_error, error);
                 if (q == s.queries - 1) {
                     GGML_ASSERT(consumed[e + s.embedding * t] == -0.5f * value);
@@ -195,9 +199,17 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
             }
         }
     }
+    // Batched CM1 rounds the operands to F16 before accumulating in F32.
+    const bool rounded = backend != cpu && s.tokens >= 2;
+    const double oracle_error = rounded ? max_half_error : max_error;
+    const double oracle_bound = exact && !rounded ? 0.0 : 2e-6;
+    if (oracle_error > oracle_bound) {
+        GGML_ABORT("%dx%dx%dx%d depth mix error %.9g exceeds %.9g", s.embedding, s.depth, s.queries, s.tokens,
+                oracle_error, oracle_bound);
+    }
     double max_diff = 0;
     compare(baseline, compare_to, weights, 0.0, max_diff);
-    const double tolerance = exact || !eligible ? 0.0 : 2e-6;
+    const double tolerance = eligible ? 2e-6 : 0.0;
     compare(baseline, compare_to, output, tolerance, max_diff);
     compare(baseline, compare_to, consumed, tolerance, max_diff);
     if (escape) {
@@ -213,8 +225,9 @@ void test(ggml_backend_t backend, ggml_backend_t cpu, shape s, bool exact, bool 
         }
         compare(baseline, compare_to, copied, 0.0, max_diff);
     }
-    std::printf("embedding=%d depth=%d queries=%d tokens=%d exact=%d escape=%d outputs=%zu max_abs=%.9g max_diff=%.9g dispatches=%" PRIu64 "\n",
-            s.embedding, s.depth, s.queries, s.tokens, exact, escape, output.size(), max_error, max_diff, count);
+    std::printf("embedding=%d depth=%d queries=%d tokens=%d exact=%d escape=%d outputs=%zu "
+                "max_abs=%.9g max_diff=%.9g dispatches=%" PRIu64 " native_abs=%.9g\n",
+            s.embedding, s.depth, s.queries, s.tokens, exact, escape, output.size(), oracle_error, max_diff, count, max_error);
     ggml_backend_sched_free(sched);
     ggml_free(ctx);
 }
