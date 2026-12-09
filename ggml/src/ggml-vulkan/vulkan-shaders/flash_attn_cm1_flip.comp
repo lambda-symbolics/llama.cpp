@@ -30,6 +30,7 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) readonly buffer T {uint32_t first_row[];};
 
 const bool CAUSAL_THRESHOLDS = (Flags & 32768) != 0;
+const bool REGISTER_RESCALE = (Flags & 65536) != 0;
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
@@ -226,6 +227,17 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
     coopMatLoad(o, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
 }
 
+// Load the row scales in the same fragment layout as the output accumulators.
+void fl_load_rescale(out coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> scale,
+                     const uint32_t ss_base, const uint32_t lr, const uint32_t lc, const float alpha) {
+    fl_sg_barrier();
+    [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+        sshf[ss_base + lr * fl_sstride + lc * (FL_OCPL / 4) + v] = ACC_TYPEV4(alpha);
+    }
+    fl_sg_barrier();
+    coopMatLoad(scale, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+}
+
 void main() {
     init_indices();
 
@@ -420,8 +432,18 @@ void main() {
             M = Mn;
             L *= alpha;
             if (!o_empty) {
-                [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
-                    fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+                if (REGISTER_RESCALE) {
+                    coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> scale;
+                    fl_load_rescale(scale, ss_base, lr, lc, alpha);
+                    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+                        [[unroll]] for (uint32_t e = 0; e < Oacc[t].length(); ++e) {
+                            Oacc[t][e] *= scale[e];
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+                        fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+                    }
                 }
             }
         }
