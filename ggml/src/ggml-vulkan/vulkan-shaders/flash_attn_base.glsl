@@ -178,7 +178,7 @@ uint32_t kv_rows_sh_base = 0x80000000u;
 const uint32_t FA_KV_ROW_INVALID = 0xFFFFFFFFu;
 #endif
 
-void init_indices()
+void init_indices(const uvec3 group_id)
 {
     N = p.N;
     KV = p.KV;
@@ -186,20 +186,20 @@ void init_indices()
     if (p.k_num > 1) {
         if (p.gqa_ratio > 1) {
             i = 0;
-            // batch and split_k share gl_WorkGroupID.x
-            gqa_iq1 = gl_WorkGroupID.x / p.k_num;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
+            // Batch and split_k share the first dispatch dimension.
+            gqa_iq1 = group_id.x / p.k_num;
+            split_k_index = group_id.x % p.k_num;
         } else {
             gqa_iq1 = 0;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
-            i = gl_WorkGroupID.x / p.k_num;
+            split_k_index = group_id.x % p.k_num;
+            i = group_id.x / p.k_num;
         }
     } else if (p.gqa_ratio > 1) {
         i = 0;
-        gqa_iq1 = gl_WorkGroupID.x;
+        gqa_iq1 = group_id.x;
         split_k_index = 0;
     } else {
-        i = gl_WorkGroupID.x;
+        i = group_id.x;
         gqa_iq1 = 0;
         split_k_index = 0;
     }
@@ -209,10 +209,8 @@ void init_indices()
     start_j = split_k_index * p.split_kv / Bc;
     end_j = CEIL_DIV(min(KV, (split_k_index + 1) * p.split_kv), Bc);
 
-    // When not using grouped query attention, all rows share the same iq2, equal to gl_WorkGroupID.y.
-    // When using grouped query attention, each workgroup does gqa_ratio consecutive values of iq2.
-    iq2 = gl_WorkGroupID.y * p.gqa_ratio;
-    iq3 = gl_WorkGroupID.z;
+    iq2 = group_id.y * p.gqa_ratio;
+    iq3 = group_id.z;
 
     // broadcast factors
     rk2 = p.neq2/p.nek2;
@@ -254,6 +252,11 @@ void init_indices()
     } else if (USE_KV_ROWS) {
         kv_indices_base = iq3 * KV;
     }
+}
+
+void init_indices()
+{
+    init_indices(gl_WorkGroupID);
 }
 
 // GQA_TOK > 1: tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio

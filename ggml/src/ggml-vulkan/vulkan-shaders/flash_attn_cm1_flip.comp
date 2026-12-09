@@ -20,6 +20,7 @@
 #include "flash_attn_base.glsl"
 
 const bool USE_FAR_BIAS = (Flags & 4096) != 0;
+const bool KV_HEAD_ORDER = (Flags & 65536) != 0;
 
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
@@ -227,7 +228,13 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
 }
 
 void main() {
-    init_indices();
+    if (KV_HEAD_ORDER) {
+        // Put the three query heads that read the same K/V tile next to each other on X.
+        const uvec3 g = gl_WorkGroupID;
+        init_indices(uvec3(g.x / 3, 3 * g.y + g.x % 3, g.z));
+    } else {
+        init_indices();
+    }
 
     const uint32_t sg = gl_SubgroupID;
     const uint32_t lane = gl_SubgroupInvocationID;

@@ -9620,6 +9620,7 @@ static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
+static constexpr uint32_t FA_FLAG_KV_HEAD_ORDER = 65536;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -9978,6 +9979,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
     }
+    static const char * kv_head_order_flag = getenv("GGML_VK_TRY_MAJORANA_KV_HEAD_ORDER");
+    const uint32_t query_tiles = CEIL_DIV(N, tuning_params.block_rows);
+    const uint32_t kv_head_order_x = 3 * query_tiles;
+    const bool kv_head_order = kv_head_order_flag && strcmp(kv_head_order_flag, "1") == 0 &&
+                               far_bias && thresholds && f32acc && tuning_params.block_rows == 64 && N >= 256 && KV >= 8192 &&
+                               query_tiles * workgroups_y * workgroups_z >= 2 * shader_core_count &&
+                               kv_head_order_x <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    if (kv_head_order) {
+        fa_pipeline_state.flags |= FA_FLAG_KV_HEAD_ORDER;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10124,6 +10135,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (trace_stage_q4 && thresholds) {
         fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
                 KV, (long long) neq1, Br, Bc, split_k);
+        if (kv_head_order) {
+            fprintf(stderr, "Vulkan KV head order: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
+                    KV, (long long) neq1, Br, Bc, split_k);
+        }
     }
 
     if (xe_fa_opt) {
@@ -10429,6 +10444,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (gqa_ratio > 1) {
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
+        } else if (kv_head_order) {
+            workgroups_x = kv_head_order_x * Br;
+            workgroups_y /= 3;
         }
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
