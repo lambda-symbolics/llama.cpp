@@ -214,6 +214,27 @@ float fl_row_sum(float v) {
     return v;
 }
 
+const bool USE_FAR_EPILOGUE = (Flags & 65536) != 0;
+
+void fl_bias_values(out float bv[FL_CPL], const bool bias_row, const bool far_tile, const float far_bias,
+                    const uint32_t bq, const uint32_t bh, const uint32_t col) {
+    if (bias_row && !(USE_FAR_BIAS && far_tile)) {
+        const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
+        uint32_t bin[FL_CPL];
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            bin[k] = fa_bias_bin(bq, col + k);
+        }
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            bv[k] = data_bias_table[toff + bin[k]];
+        }
+    } else {
+        const float value = bias_row ? far_bias : 0.0;
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            bv[k] = value;
+        }
+    }
+}
+
 void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o, const uint32_t ss_base, const uint32_t lr, const uint32_t lc, const float alpha) {
     fl_sg_barrier();
     coopMatStore(o, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
@@ -292,7 +313,7 @@ void main() {
         fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
-    uint32_t bq, bh;
+    uint32_t bq = 0, bh = 0;
     const bool bias_row = USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh);
     const uint32_t far = BiasBins - 1;
     int32_t query_pos = 0;
@@ -334,25 +355,8 @@ void main() {
             far_tile = query_pos >= max_pos && uint32_t(query_pos) - uint32_t(max_pos) >= far;
         }
         float bv[FL_CPL];
-        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-            bv[k] = 0.0;
-        }
-        if (bias_row) {
-            if (USE_FAR_BIAS && far_tile) {
-                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    bv[k] = far_bias;
-                }
-            } else {
-                const uint32_t kv_col = j * Bc + lc * FL_CPL;
-                const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
-                uint32_t bin[FL_CPL];
-                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    bin[k] = fa_bias_bin(bq, kv_col + k);
-                }
-                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    bv[k] = data_bias_table[toff + bin[k]];
-                }
-            }
+        if (!USE_FAR_EPILOGUE) {
+            fl_bias_values(bv, bias_row, far_tile, far_bias, bq, bh, j * Bc + lc * FL_CPL);
         }
 
         coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Sacc[Bc / 16];
@@ -390,7 +394,14 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
+        if (USE_FAR_EPILOGUE && mask_bits == MASK_OPT_ALL_ZERO && bias_row && far_tile) {
+            [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                s[k] += slope_v * far_bias;
+            }
+        } else if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
+            if (USE_FAR_EPILOGUE) {
+                fl_bias_values(bv, bias_row, far_tile, far_bias, bq, bh, j * Bc + lc * FL_CPL);
+            }
             if (CAUSAL_THRESHOLDS && mask_bits != MASK_OPT_ALL_ZERO) {
                 const uint32_t col = j * Bc + lc * FL_CPL;
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
