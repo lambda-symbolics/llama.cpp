@@ -1961,6 +1961,8 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
             has_dm = true;                          break;
         case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_MXFP4:
             has_kvalues = true;                     break;
+        case GGML_TYPE_Q2_K:
+            kscales2 = true; has_dm = true;         break;
         case GGML_TYPE_Q3_K: case GGML_TYPE_Q6_K:
             kscales2 = true;                        break;
         case GGML_TYPE_NVFP4:
@@ -1980,11 +1982,10 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     uint32_t total = 0;
     total += BM * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_a_qs
     total += BN * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_b_qs
-    total += has_dm ? (BM * BK_STEP * 2u * (uint32_t)sizeof(float))   // buf_a_dm (vec2)
-                    : (BM * BK_STEP * KSCALES * (uint32_t)sizeof(float)); // buf_a_d
+    total += BM * BK_STEP * KSCALES * (uint32_t)sizeof(float) * (has_dm ? 2u : 1u); // buf_a_dm or buf_a_d
     total += BN * BK_STEP * (uint32_t)sizeof(float);     // buf_b_d
     if (has_dm) {
-        total += BN * BK_STEP * (uint32_t)sizeof(float); // buf_b_s
+        total += BN * BK_STEP * KSCALES * (uint32_t)sizeof(float); // buf_b_s
     }
     if (has_kvalues) {
         total += 16u * (uint32_t)sizeof(int8_t);         // cm1_kvalues[16]
@@ -2367,7 +2368,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const bool is_k_quant = (t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K ||
                                      t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
                                      t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ3_S);
-            const bool cm1_k_tile = (t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q6_K ||
+            const bool cm1_k_tile = (t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K || t == GGML_TYPE_Q6_K ||
                                      t == GGML_TYPE_NVFP4);
 
             const auto & s_int   = use_cm1_int ? (cm1_k_tile ? s_warptile_mmq_cm1_int_k : s_warptile_mmq_cm1_int)
@@ -3160,6 +3161,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            if (rdna3 && cm1_sg == 32 && itm == 16 && itn == 16 && itk == 16 && getenv("GGML_VK_TRY_MAJORANA_ROUTED_CM1") != nullptr) {
+                cm1_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k,
+                    "matmul_id_subgroup_q2_k_q8_1_cm1", matmul_id_subgroup_q2_k_q8_1_cm1_len, matmul_id_subgroup_q2_k_q8_1_cm1_data,
+                    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            }
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q3_k_q8_1",   matmul_id_subgroup_q3_k_q8_1_cm1_len,   matmul_id_subgroup_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q4_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_k_q8_1",   matmul_id_subgroup_q4_k_q8_1_cm1_len,   matmul_id_subgroup_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -8841,7 +8847,14 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
+    const bool majorana_routed_q8 = ctx->device->architecture == AMD_RDNA3 &&
+            ctx->device->coopmat_support && !ctx->device->coopmat2 && src0->type == GGML_TYPE_Q2_K;
+    const bool majorana_gate_up = !x_non_contig && ggml_is_contiguous(src0) &&
+            ne00 == 2304 && ne01 == 2304 && n_as == 128 && src0->ne[3] == 1 &&
+            nei0 == 8 && (nei1 == 512 || nei1 == 768 || nei1 == 1024) && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+            ne11 == 1 && ne12 == nei1 && ne13 == 1;
+    const bool can_quantize_y = (!majorana_routed_q8 || majorana_gate_up) &&
+                                ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     const bool gsq_routed_f16_shape = ctx->device->architecture == AMD_RDNA3 &&
             !x_non_contig && ne00 == 2048 && ne01 == 512 && n_as == 256 && src0->ne[3] == 1 &&

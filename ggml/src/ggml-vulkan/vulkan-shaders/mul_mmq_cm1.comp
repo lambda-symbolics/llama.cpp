@@ -19,7 +19,7 @@
 
 #include "types.glsl"
 
-#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
+#if defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
 #define KSCALES 2
 #else
 #define KSCALES 1
@@ -98,10 +98,14 @@ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture 
 const uint QPITCH = BK_STEP * (BK / 4) + 4;
 
 shared uint32_t buf_a_qs[BM * QPITCH];
+#if defined(DATA_A_Q2_K)
+shared vec2 buf_a_dm[BM * BK_STEP * KSCALES];
+#else
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
 #else
 shared float buf_a_d[BM * BK_STEP * KSCALES];
+#endif
 #endif
 
 // uvec4 so that the B stores and fragment loads move 16 bytes per access
@@ -110,6 +114,9 @@ shared float buf_b_d[BN * BK_STEP];
 
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared float buf_b_s[BN * BK_STEP];
+#endif
+#if defined(DATA_A_Q2_K)
+shared float buf_b_s[BN * BK_STEP * KSCALES];
 #endif
 
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
@@ -313,8 +320,18 @@ void main() {
 
                     float scale_a[CM_ELEMS];
                     float nbias_a[CM_ELEMS];
+#if defined(DATA_A_Q2_K)
+                float min_a[CM_ELEMS];
+#endif
                     [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                        scale_a[e] = buf_a_d[(ks * KSCALES + h) * BM + a_row0 + r * TM + cm_elem_row(e)];
+                    const uint scale_idx = (ks * KSCALES + h) * BM + a_row0 + r * TM + cm_elem_row(e);
+#if defined(DATA_A_Q2_K)
+                    const vec2 dm = buf_a_dm[scale_idx];
+                    scale_a[e] = dm.x;
+                    min_a[e] = dm.y;
+#else
+                    scale_a[e] = buf_a_d[scale_idx];
+#endif
                         if (USE_MAGIC_BIAS) {
                             nbias_a[e] = -ACC_BIAS_F * scale_a[e];
                         }
@@ -325,6 +342,9 @@ void main() {
                         coopMatLoad(cache_b, buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
 
                         const float scale_b_v = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
+#if defined(DATA_A_Q2_K)
+                    const float sum_b = buf_b_s[(ks * KSCALES + h) * BN + b_col0 + c * TN + elem_col0];
+#endif
 
                         coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
                             coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
@@ -333,9 +353,14 @@ void main() {
 
                         const uint tile_idx = r * cms_per_col + c;
                         [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+#if defined(DATA_A_Q2_K)
+                        const float min_term = min_a[e] * sum_b;
+#else
+                        const float min_term = -0.0;
+#endif
                             sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
                                 sums[tile_idx * CM_ELEMS + e], int(acc[e]),
-                                scale_a[e], nbias_a[e], scale_b_v, -0.0);
+                            scale_a[e], nbias_a[e], scale_b_v, min_term);
                         }
                     }
                 }

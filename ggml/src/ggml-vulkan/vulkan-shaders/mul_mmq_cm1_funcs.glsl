@@ -403,6 +403,42 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_Q2_K)
+
+struct block_a_prefetch {
+    uint32_t qs0;
+    uint32_t qs1;
+    uint ib;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    const uint ib_k = ib / 8;
+    const uint sub = ib % 8;
+    const uint qs_idx = (sub / 4) * 8 + loadr * 2;
+    const uint shift = (sub % 4) * 2;
+    block_a_prefetch blk;
+    blk.qs0 = (data_a_packed32[ib_k].qs[qs_idx    ] >> shift) & 0x03030303u;
+    blk.qs1 = (data_a_packed32[ib_k].qs[qs_idx + 1] >> shift) & 0x03030303u;
+    blk.ib = ib;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint offset = buf_ib * QPITCH + ks * (BK / 4) + loadr * 2;
+    buf_a_qs[offset    ] = blk.qs0;
+    buf_a_qs[offset + 1] = blk.qs1;
+    if (loadr == 0) {
+        const uint ib_k = blk.ib / 8;
+        const uint sub = blk.ib % 8;
+        const uint scales = uint(data_a_packed16[ib_k].scales[sub]);
+        const vec2 dm = vec2(data_a_packed32[ib_k].dm);
+        [[unroll]] for (uint h = 0; h < KSCALES; h++) {
+            const uint scale = (scales >> (8 * h)) & 0xffu;
+            const vec2 scaled_dm = vec2(dm.x * float(scale & 15u), -dm.y * float(scale >> 4));
+            buf_a_dm[(ks * KSCALES + h) * BM + buf_ib] = in_bounds ? scaled_dm : vec2(0.0f);
+        }
+    }
+}
 #elif defined(DATA_A_Q3_K)
 
 struct block_a_prefetch {
@@ -529,6 +565,12 @@ block_b_prefetch block_b_load(uint ib_outer, uint ib_inner, uint loadr) {
 void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
     const ivec4 v = in_bounds ? blk.qs : ivec4(0);
     buf_b_qs[(buf_ib * QPITCH + ks * (BK / 4)) / 4 + loadr] = uvec4(v);
+#if defined(DATA_A_Q2_K)
+    // Q2_K uses a separate minimum for each half of a Q8_1 block.
+    const ivec4 sums = ivec4(unpack8(int(v.x))) + ivec4(unpack8(int(v.y))) +
+                       ivec4(unpack8(int(v.z))) + ivec4(unpack8(int(v.w)));
+    buf_b_s[(ks * KSCALES + loadr) * BN + buf_ib] = float(blk.d) * float(sums.x + sums.y + sums.z + sums.w);
+#endif
     if (loadr == 0) {
         buf_b_d[ks * BN + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
