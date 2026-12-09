@@ -2993,6 +2993,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
 
+            const char * dense = getenv("GGML_VK_TRY_MAJORANA_DENSE_Q2_K_REUSE");
+            if (dense && strcmp(dense, "1") == 0 && !key.mul_mat_id && key.type_a == GGML_TYPE_Q2_K &&
+                    key.type_b == GGML_TYPE_F16 && key.f16acc && device->architecture == AMD_RDNA3 &&
+                    device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16) {
+                const auto large = std::find_if(tc.begin(), tc.end(), [](const vk_tile_config & tile) {
+                    return tile.warptile[1] == 128 && tile.warptile[2] == 128 && tile.warptile[3] == 32;
+                });
+                if (large != tc.end()) {
+                    spec_fn_t dense_reuse = [&](const std::vector<uint32_t>& wt, bool a) {
+                        auto spec = qs(wt, a);
+                        GGML_ASSERT(spec.size() == 13);
+                        spec.insert(spec.end(), {4u, 0u, 0u, uint32_t(a)});
+                        return spec;
+                    };
+                    auto dense_key = key;
+                    dense_key.majorana_weight_reuse = true;
+                    create_mm_pipelines(dense_key, {*large}, name + "_majorana_dense_reuse", len, data, pc_size, pc,
+                                        dense_reuse, false, true, 0, true, cm1_pin);
+                }
+            }
+
             const char * flag = getenv("GGML_VK_TRY_MAJORANA_Q2_K_WEIGHT_REUSE");
             const char * ab = getenv("GGML_VK_TRY_MAJORANA_Q2_K_REUSE_AB");
             const bool reuse_ab = ab && strcmp(ab, "1") == 0;
@@ -7720,6 +7741,17 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
+    // The packed load starts at K=0 and assumes full tiles.
+    if (aligned && split_k == 1 && stream_k_groups == 0 && !needs_64b_indexing && !qx_needs_dequant &&
+            mmp_type_a == GGML_TYPE_Q2_K && mmp_type_b == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+            ne01 == 3072 && ne11 == 1024 && ne10 == 2304 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            pipeline->wg_denoms[0] == 128 && pipeline->wg_denoms[1] == 128) {
+        const auto * reuse = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst),
+                                                                 false, false, false, true);
+        if (reuse != nullptr && reuse->front().aligned) {
+            pipeline = reuse->front().aligned;
+        }
+    }
     static const bool trace_majorana_dense = getenv("GGML_VK_TRACE_MAJORANA_DENSE_Q2_K") != nullptr;
     if (trace_majorana_dense && src0->type == GGML_TYPE_Q2_K && ne01 == 3072 && ne11 == 1024 && ne10 == 2304) {
         std::cerr << "ggml_vulkan: Majorana dense Q2_K pipeline=" << pipeline->name

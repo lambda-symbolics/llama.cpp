@@ -215,6 +215,8 @@ layout(constant_id = 15) const bool stream_k = false;
 #if defined(COOPMAT) && defined(MULMAT_QUANT) && defined(MUL_MAT_ID)
 layout(constant_id = 15) const bool MAJORANA_WEIGHT_REUSE = false;
 layout(constant_id = 16) const bool MAJORANA_ACTIVATION_REUSE = false;
+#elif defined(COOPMAT) && defined(MULMAT_QUANT)
+layout(constant_id = 16) const bool MAJORANA_WEIGHT_REUSE = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
@@ -403,7 +405,7 @@ void main() {
     }
 #endif
 
-#if defined(COOPMAT) && defined(MULMAT_QUANT) && defined(MUL_MAT_ID)
+#if defined(COOPMAT) && defined(MULMAT_QUANT)
     const bool reuse_q2 = MAJORANA_WEIGHT_REUSE && MmTypeA == GGML_TYPE_Q2_K && BK == 32;
     const uint q2_rows_per_thread = (BM + BLOCK_SIZE / 8 - 1) / (BLOCK_SIZE / 8);
     uvec3 q2_words[q2_rows_per_thread];
@@ -411,7 +413,7 @@ void main() {
 #endif
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
-#if defined(COOPMAT) && defined(MULMAT_QUANT) && defined(MUL_MAT_ID)
+#if defined(COOPMAT) && defined(MULMAT_QUANT)
             if (reuse_q2) {
                 // The four 32-wide steps in each half block use the same packed codes.
                 const uint slot = l / loadstride_a;
