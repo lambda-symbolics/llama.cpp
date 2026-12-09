@@ -9701,6 +9701,7 @@ static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
 static constexpr uint32_t FA_FLAG_FAR_EPILOGUE = 65536;
+static constexpr uint32_t FA_FLAG_MAJORANA_SCORE_PITCH = 131072;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -10065,6 +10066,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_epilogue) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_EPILOGUE;
     }
+    static const char * score_pitch_flag = getenv("GGML_VK_TRY_MAJORANA_SCORE_PITCH");
+    const bool score_pitch = score_pitch_flag && strcmp(score_pitch_flag, "1") == 0 && far_epilogue &&
+                             tuning_params.path == FA_COOPMAT1 && tuning_params.block_rows == 64 &&
+                             tuning_params.subgroup_size == 64 && HSK == 128 && HSV == 128 &&
+                             k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+                             ctx->device->properties.limits.maxComputeSharedMemorySize >= 64 * 11 * 16 + 16;
+    if (score_pitch) {
+        fa_pipeline_state.flags |= FA_FLAG_MAJORANA_SCORE_PITCH;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10211,6 +10221,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (trace_stage_q4 && thresholds) {
         fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d\n",
                 KV, (long long) neq1, Br, Bc, split_k, far_epilogue);
+    }
+    if (trace_stage_q4 && thresholds) {
+        fprintf(stderr, "Vulkan Majorana score pitch: kv=%u queries=%lld subgroup=%u vec4=%u\n",
+                KV, (long long) neq1, tuning_params.subgroup_size, score_pitch ? 11u : Bc / 4 + (f32acc ? 1u : 2u));
     }
 
     if (xe_fa_opt) {

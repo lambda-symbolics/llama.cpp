@@ -56,10 +56,11 @@ const uint32_t fl_kvbuf = fl_vtsize > Bc * fl_kstride ? fl_vtsize : Bc * fl_kstr
 // 16 B keeps the following shared arrays 16-B aligned for coopmat load/store
 shared uvec2 kvshf[FLIP_DIRECT ? 2 : 2 * fl_kvbuf];
 
+const bool WIDER_SCORE_PITCH = (Flags & 131072) != 0;
 #if defined(ACC_TYPE_MAX)
 const uint32_t fl_sstride = Bc / 4 + 2;
 #else
-const uint32_t fl_sstride = Bc / 4 + 1;
+const uint32_t fl_sstride = Bc / 4 + (WIDER_SCORE_PITCH ? 3 : 1);
 #endif
 shared ACC_TYPEV4 sshf[row_split * 16 * fl_sstride];
 
@@ -264,7 +265,7 @@ void main() {
 
     // Q (scaled) -> coopmat A registers, staged through this subgroup's A slab
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[HSK_pad / 16];
-    const uint32_t qdt = fl_astride * FL_PACK / 4;
+    const uint32_t qdt = (WIDER_SCORE_PITCH ? Bc / 4 + 1 : fl_astride) * FL_PACK / 4;
     [[unroll]] for (uint32_t dbase = 0; dbase < HSK_pad / 16; dbase += qdt) {
         [[unroll]] for (uint32_t idx0 = 0; idx0 < 16 * qdt * 4; idx0 += SubGroupSize) {
             const uint32_t idx = idx0 + lane;
