@@ -1,6 +1,5 @@
 #version 450
 
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 layout(local_size_x = 128) in;
 
 layout(binding = 0) readonly buffer States { float states[]; };
@@ -26,17 +25,16 @@ void main() {
     if (p.queries == 1) {
         float sum = 0.0;
         for (uint d = 0; d < p.depth; ++d) {
-            const float state = float(float16_t(states[input_base + d * p.embedding]));
-            const float weight = float(float16_t(scores[score_base + d]));
-            sum = fma(state, weight, sum);
+            const vec2 operands = unpackHalf2x16(packHalf2x16(vec2(states[input_base + d * p.embedding], scores[score_base + d])));
+            sum = fma(operands.x, operands.y, sum);
         }
         output_data[output_base] = sum;
     } else {
         vec3 sum = vec3(0.0);
         for (uint d = 0; d < p.depth; ++d) {
-            const float state = float(float16_t(states[input_base + d * p.embedding]));
-            const f16vec3 weights = f16vec3(scores[score_base + d], scores[score_base + p.depth + d], scores[score_base + 2 * p.depth + d]);
-            sum = fma(vec3(state), vec3(weights), sum);
+            const vec2 a = unpackHalf2x16(packHalf2x16(vec2(states[input_base + d * p.embedding], scores[score_base + d])));
+            const vec2 b = unpackHalf2x16(packHalf2x16(vec2(scores[score_base + p.depth + d], scores[score_base + 2 * p.depth + d])));
+            sum = fma(vec3(a.x), vec3(a.y, b), sum);
         }
         output_data[output_base] = sum.x;
         output_data[output_base + 1] = sum.y;
