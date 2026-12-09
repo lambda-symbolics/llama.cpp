@@ -16,6 +16,9 @@ layout (binding = 0) readonly buffer A {float16_t data_a[];};
 layout (binding = 0) readonly buffer Av4 {f16vec4 data_av4[];};
 layout (binding = 0) readonly buffer T {uint first_row[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
+#ifdef COMPACT_KEY_MAX
+layout (binding = 2) readonly buffer BI {int key_pos[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint nem0;
@@ -104,6 +107,16 @@ void summarize_thresholds() {
         const uint latest = subgroupMax(valid ? first : 0u);
         const uint code = earliest >= hi ? MASK_OPT_ALL_NEG_INF : latest <= lo ? MASK_OPT_ALL_ZERO : 0u;
         codes |= code << (2 * tile);
+#ifdef COMPACT_KEY_MAX
+        // The first query block writes the maxima for all query blocks.
+        const uint key_tile = gl_WorkGroupID.x * 16 + tile;
+        if (gl_WorkGroupID.y == 0 && key_tile < nem0 / Bc) {
+            const int maximum = subgroupMax(valid ? key_pos[col] : int(0x80000000u));
+            if (gl_SubgroupInvocationID == 0) {
+                data_d[nbd2 + key_tile] = uint(maximum);
+            }
+        }
+#endif
     }
     if (gl_SubgroupInvocationID == 0) {
         causal_codes[gl_SubgroupID] = codes;

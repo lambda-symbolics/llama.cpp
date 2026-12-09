@@ -3870,8 +3870,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     for (auto &it : device->pipeline_fa_mask_opt) {
-        const auto [Br, Bc, thresholds] = it.first;
-        ggml_vk_create_pipeline(device, it.second, thresholds ? "fa_causal_thresholds_opt" : "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, Br, Bc, thresholds}, 1, true, true, device->subgroup_size);
+        const auto [Br, Bc, thresholds, key_max] = it.first;
+        ggml_vk_create_pipeline(device, it.second, key_max ? "fa_causal_thresholds_key_max" : thresholds ? "fa_causal_thresholds_opt" : "fa_mask_opt",
+                                key_max ? fa_mask_opt_key_max_len : fa_mask_opt_len, key_max ? fa_mask_opt_key_max_data : fa_mask_opt_data,
+                                "main", key_max ? 3 : 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1},
+                                {128, 128 / device->subgroup_size, Br, Bc, thresholds}, 1, true, true, device->subgroup_size);
     }
 
     {
@@ -9644,6 +9647,7 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
+static constexpr uint32_t FA_FLAG_COMPACT_KEY_MAX = 16384;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
@@ -10003,6 +10007,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_bias) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_BIAS;
     }
+    static const char * key_max_flag = getenv("GGML_VK_TRY_MAJORANA_COMPACT_KEY_MAX");
+    const bool key_max = key_max_flag && strcmp(key_max_flag, "1") == 0 && thresholds && far_bias && f32acc &&
+                         nem2 == 1 && nem3 == 1 && nem0 == KV && KV % 32 == 0 && tuning_params.block_rows == 64;
+    if (key_max) {
+        fa_pipeline_state.flags |= FA_FLAG_COMPACT_KEY_MAX;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10147,8 +10157,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
     if (trace_stage_q4 && thresholds) {
-        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
-                KV, (long long) neq1, Br, Bc, split_k);
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u key_max=%d\n",
+                KV, (long long) neq1, Br, Bc, split_k, key_max);
     }
 
     if (xe_fa_opt) {
@@ -10181,14 +10191,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     const uint32_t mask_opt_num_dwords = CEIL_DIV(nem0, 16 * Bc);
-    const uint64_t mask_opt_size = sizeof(uint32_t) * mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2 * nem3;
+    const uint64_t mask_opt_words = uint64_t(mask_opt_num_dwords) * CEIL_DIV(nem1, Br) * nem2 * nem3;
+    const uint64_t mask_opt_size = sizeof(uint32_t) * (mask_opt_words + (key_max ? KV / Bc : 0));
 
     vk_pipeline pipeline_fa_mask_opt = nullptr;
     if (use_mask_opt) {
         {
             std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
             auto &pipelines = ctx->device->pipeline_fa_mask_opt;
-            const auto key = std::make_tuple(Br, Bc, thresholds);
+            const auto key = std::make_tuple(Br, Bc, thresholds, key_max);
             auto it = pipelines.find(key);
             if (it != pipelines.end()) {
                 pipeline_fa_mask_opt = it->second;
@@ -10320,9 +10331,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2,
         };
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
-                                  { mask_buf, mask_opt_buf }, opt_pc,
-                                  { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
+        const std::array<uint32_t, 3> groups = { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 };
+        if (key_max) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt, { mask_buf, mask_opt_buf, bias_idxs_buf }, opt_pc, groups);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt, { mask_buf, mask_opt_buf }, opt_pc, groups);
+        }
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
