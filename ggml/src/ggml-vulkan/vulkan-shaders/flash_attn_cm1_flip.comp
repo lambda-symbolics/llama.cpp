@@ -215,6 +215,8 @@ float fl_row_sum(float v) {
 }
 
 const bool USE_FAR_EPILOGUE = (Flags & 65536) != 0;
+const bool USE_FAR_MASK_SUMMARY = (Flags & 131072) != 0;
+#define MASK_OPT_ALL_ZERO_FAR 3
 
 void fl_bias_values(out float bv[FL_CPL], const bool bias_row, const bool far_tile, const float far_bias,
                     const uint32_t bq, const uint32_t bh, const uint32_t col) {
@@ -332,6 +334,8 @@ void main() {
     while (j < end_j) {
         const uint32_t jn = fl_next_tile(j + 1);
         const uint32_t mask_bits = fl_mask_bits(j);
+        const bool summary_far = USE_FAR_MASK_SUMMARY && mask_bits == MASK_OPT_ALL_ZERO_FAR;
+        const bool all_visible = mask_bits == MASK_OPT_ALL_ZERO || summary_far;
 
         if (!FLIP_DIRECT) {
             barrier();
@@ -344,8 +348,8 @@ void main() {
             }
         }
 
-        bool far_tile = false;
-        if (USE_FAR_BIAS) {
+        bool far_tile = summary_far;
+        if (USE_FAR_BIAS && !summary_far) {
             // If the largest key position is far from the query, all keys use the far bin.
             int32_t max_pos = lane < Bc ? data_bias_idx[j * Bc + lane] : int32_t(0x80000000u);
             [[unroll]] for (uint32_t gap = Bc / 2; gap > 0; gap /= 2) {
@@ -394,20 +398,20 @@ void main() {
             }
         }
 
-        if (USE_FAR_EPILOGUE && mask_bits == MASK_OPT_ALL_ZERO && bias_row && far_tile) {
+        if (USE_FAR_EPILOGUE && all_visible && bias_row && far_tile) {
             [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                 s[k] += slope_v * far_bias;
             }
-        } else if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
+        } else if (MASK_ENABLE && (!all_visible || USE_BIAS) && myrow < p.nem1) {
             if (USE_FAR_EPILOGUE) {
                 fl_bias_values(bv, bias_row, far_tile, far_bias, bq, bh, j * Bc + lc * FL_CPL);
             }
-            if (CAUSAL_THRESHOLDS && mask_bits != MASK_OPT_ALL_ZERO) {
+            if (CAUSAL_THRESHOLDS && !all_visible) {
                 const uint32_t col = j * Bc + lc * FL_CPL;
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     bv[k] += myrow >= first_row[col + k] ? 0.0 : uintBitsToFloat(0xff800000u);
                 }
-            } else if (!CAUSAL_THRESHOLDS && (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO)) {
+            } else if (!CAUSAL_THRESHOLDS && (!USE_BIAS || !all_visible)) {
                 const uint32_t moff = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     bv[k] += float(data_m[moff + k]);

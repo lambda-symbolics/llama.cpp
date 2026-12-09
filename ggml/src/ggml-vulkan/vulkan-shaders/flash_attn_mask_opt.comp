@@ -16,6 +16,11 @@ layout (binding = 0) readonly buffer A {float16_t data_a[];};
 layout (binding = 0) readonly buffer Av4 {f16vec4 data_av4[];};
 layout (binding = 0) readonly buffer T {uint first_row[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
+#ifdef SUMMARIZE_FAR
+layout (binding = 2) readonly buffer P {int positions[];};
+#define MASK_OPT_ALL_ZERO_FAR 3
+const uint MAJORANA_FAR = 1024;
+#endif
 
 layout (push_constant) uniform parameter {
     uint nem0;
@@ -95,6 +100,16 @@ shared uint causal_codes[NUM_SUBGROUPS];
 void summarize_thresholds() {
     const uint lo = gl_WorkGroupID.y * Br;
     const uint hi = min(lo + Br, nem1);
+#ifdef SUMMARIZE_FAR
+    const bool full_rows = hi - lo == Br;
+    int min_query = int(0x7fffffffu);
+    if (full_rows) {
+        for (uint r = gl_SubgroupInvocationID; r < Br; r += gl_SubgroupSize) {
+            min_query = min(min_query, positions[nem0 + lo + r]);
+        }
+        min_query = subgroupMin(min_query);
+    }
+#endif
     uint codes = 0;
     for (uint tile = gl_SubgroupID; tile < 16; tile += NUM_SUBGROUPS) {
         const uint col = (gl_WorkGroupID.x * 16 + tile) * Bc + gl_SubgroupInvocationID;
@@ -102,7 +117,17 @@ void summarize_thresholds() {
         const uint first = valid ? first_row[col] : nem1;
         const uint earliest = subgroupMin(first);
         const uint latest = subgroupMax(valid ? first : 0u);
-        const uint code = earliest >= hi ? MASK_OPT_ALL_NEG_INF : latest <= lo ? MASK_OPT_ALL_ZERO : 0u;
+        uint code = earliest >= hi ? MASK_OPT_ALL_NEG_INF : latest <= lo ? MASK_OPT_ALL_ZERO : 0u;
+#ifdef SUMMARIZE_FAR
+        const uint col_base = col - gl_SubgroupInvocationID;
+        if (full_rows && col_base + Bc <= nem0 && code == MASK_OPT_ALL_ZERO) {
+            const int key_pos = valid ? positions[col] : int(0x80000000u);
+            const int max_key = subgroupMax(key_pos);
+            if (min_query >= max_key && uint(min_query) - uint(max_key) >= MAJORANA_FAR) {
+                code = MASK_OPT_ALL_ZERO_FAR;
+            }
+        }
+#endif
         codes |= code << (2 * tile);
     }
     if (gl_SubgroupInvocationID == 0) {
