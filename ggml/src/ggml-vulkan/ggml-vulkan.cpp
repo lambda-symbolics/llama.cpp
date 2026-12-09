@@ -9701,6 +9701,7 @@ static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
 static constexpr uint32_t FA_FLAG_FAR_EPILOGUE = 65536;
+static constexpr uint32_t FA_FLAG_MAJORANA_SHARE_KEYS = 131072;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -10065,6 +10066,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_epilogue) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_EPILOGUE;
     }
+    static const char * share_keys_flag = getenv("GGML_VK_TRY_MAJORANA_SHARE_KEYS");
+    const uint32_t share_keys_lds = 32 * (128 / 4 + 2) * 8 + 64 * (32 / 4 + 1) * 16;
+    const bool share_keys = share_keys_flag && strcmp(share_keys_flag, "1") == 0 && far_epilogue &&
+                            tuning_params.path == FA_COOPMAT1 && tuning_params.block_rows == 64 &&
+                            tuning_params.subgroup_size == 64 && HSK == 128 && HSV == 128 &&
+                            k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+                            ctx->device->properties.limits.maxComputeSharedMemorySize >= share_keys_lds;
+    if (share_keys) {
+        fa_pipeline_state.flags |= FA_FLAG_MAJORANA_SHARE_KEYS;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10211,6 +10222,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (trace_stage_q4 && thresholds) {
         fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d\n",
                 KV, (long long) neq1, Br, Bc, split_k, far_epilogue);
+    }
+    if (trace_stage_q4 && far_epilogue && tuning_params.block_rows == 64 && tuning_params.subgroup_size == 64 && HSK == 128 && HSV == 128) {
+        fprintf(stderr, "Vulkan Majorana key loads: kv=%u queries=%lld subgroup=%u shared=%d\n",
+                KV, (long long) neq1, tuning_params.subgroup_size, share_keys);
     }
 
     if (xe_fa_opt) {

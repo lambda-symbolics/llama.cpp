@@ -48,13 +48,14 @@ const uint32_t FL_VLD = CEIL_DIV(Bc * HSV_pad / 8, WorkGroupSize);
 const bool FL_VT = (uint32_t((FL_VLD % 4) == 0) * uint32_t((WorkGroupSize % (HSV_pad / 8)) == 0) *
                     uint32_t(FL_VLD * (WorkGroupSize / (HSV_pad / 8)) == Bc)) != 0;
 
+const bool SHARE_KEYS = (Flags & 131072) != 0;
 // LDS in uvec2 (4 halfs) units
 const uint32_t fl_kstride = D_pad / 4 + 2;
 const uint32_t fl_vtstride = Bc / 4 + 2;
 const uint32_t fl_vtsize = FL_VT ? HSV_pad * fl_vtstride : 0;
 const uint32_t fl_kvbuf = fl_vtsize > Bc * fl_kstride ? fl_vtsize : Bc * fl_kstride;
 // 16 B keeps the following shared arrays 16-B aligned for coopmat load/store
-shared uvec2 kvshf[FLIP_DIRECT ? 2 : 2 * fl_kvbuf];
+shared uvec2 kvshf[SHARE_KEYS ? Bc * fl_kstride : (FLIP_DIRECT ? 2 : 2 * fl_kvbuf)];
 
 #if defined(ACC_TYPE_MAX)
 const uint32_t fl_sstride = Bc / 4 + 2;
@@ -322,10 +323,13 @@ void main() {
         query_pos = data_bias_idx[p.KV + bq];
         far_bias = data_bias_table[(bq * p.neq2 + bh) * BiasBins + far];
     }
-    uint32_t j = (FLIP_DIRECT && row0 >= N) ? end_j : fl_next_tile(start_j);
-    if (!FLIP_DIRECT && j < end_j) {
+    // All subgroups must reach the workgroup barriers, including padding rows in the last tile.
+    uint32_t j = (FLIP_DIRECT && !SHARE_KEYS && row0 >= N) ? end_j : fl_next_tile(start_j);
+    if ((!FLIP_DIRECT || SHARE_KEYS) && j < end_j) {
         fl_load_k(j, k_offset);
-        fl_load_v(j, v_offset);
+        if (!FLIP_DIRECT) {
+            fl_load_v(j, v_offset);
+        }
     }
 
     [[dont_unroll]]
@@ -333,14 +337,18 @@ void main() {
         const uint32_t jn = fl_next_tile(j + 1);
         const uint32_t mask_bits = fl_mask_bits(j);
 
-        if (!FLIP_DIRECT) {
+        if (!FLIP_DIRECT || SHARE_KEYS) {
             barrier();
             fl_store_k();
-            fl_store_v(fl_kvbuf);
+            if (!FLIP_DIRECT) {
+                fl_store_v(fl_kvbuf);
+            }
             barrier();
             if (jn < end_j) {
                 fl_load_k(jn, k_offset);
-                fl_load_v(jn, v_offset);
+                if (!FLIP_DIRECT) {
+                    fl_load_v(jn, v_offset);
+                }
             }
         }
 
@@ -366,7 +374,7 @@ void main() {
         [[unroll]] for (uint32_t d = 0; d < HSK_pad / 16; ++d) {
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Kb;
-                if (FLIP_DIRECT) {
+                if (FLIP_DIRECT && !SHARE_KEYS) {
                     coopMatLoad(Kb, data_kf4, (k_offset + (j * Bc + c * 16) * k_stride) / 4 + d * 4, k_stride / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
                     coopMatLoad(Kb, kvshf, c * 16 * fl_kstride + d * 4, fl_kstride, gl_CooperativeMatrixLayoutColumnMajor);
