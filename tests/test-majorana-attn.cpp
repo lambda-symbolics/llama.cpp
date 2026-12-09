@@ -25,6 +25,7 @@ struct test_case {
     bool edge;
     ggml_prec prec;
     bool causal = false;
+    bool uniform = false;
 };
 
 struct inputs {
@@ -49,6 +50,10 @@ struct inputs {
         if (c.edge) {
             fill(sinks, 4.0f);
         }
+        if (c.uniform) {
+            std::fill(q.begin(), q.end(), 0.0f);
+            std::fill(bias.begin(), bias.end(), 0.0f);
+        }
 
         const size_t rows = size_t(kv_heads) * c.kv;
         std::vector<float> floats(rows * width);
@@ -56,7 +61,11 @@ struct inputs {
         v.resize(rows * ggml_row_size(GGML_TYPE_Q4_0, width));
         fill(floats, 1.0f);
         GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, floats.data(), k.data(), 0, rows, width, nullptr) == k.size());
-        fill(floats, 1.0f);
+        if (c.uniform) {
+            std::fill(floats.begin(), floats.end(), 1.0f);
+        } else {
+            fill(floats, 1.0f);
+        }
         GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q4_0, floats.data(), v.data(), 0, rows, width, nullptr) == v.size());
 
         mask.resize(size_t(c.kv) * c.queries);
@@ -208,6 +217,39 @@ void compare(ggml_backend_t backend, ggml_backend_t cpu, test_case c, bool check
     std::fflush(stdout);
     GGML_ASSERT(max_err <= 0.008f && sum_err / sum_ref <= 5e-4);
 }
+
+void compare_accumulation(ggml_backend_t backend, ggml_backend_t cpu, test_case c) {
+    const inputs in(c);
+    const auto reference = cpu ? run(cpu, c, in, 0) : run(backend, c, in, 0, true, true);
+    for (const auto prec : {GGML_PREC_F32, GGML_PREC_F16}) {
+        c.prec = prec;
+        const auto result = run(backend, c, in, 0, true, true);
+        GGML_ASSERT(result.size() == reference.size());
+        double sum_err = 0.0, sum_ref = 0.0;
+        float max_err = 0.0f;
+        size_t nonfinite = 0, empty_nonzero = 0;
+        for (size_t i = 0; i < result.size(); ++i) {
+            GGML_ASSERT(std::isfinite(reference[i]));
+            sum_ref += double(reference[i]) * reference[i];
+            if (!std::isfinite(result[i])) {
+                ++nonfinite;
+                continue;
+            }
+            empty_nonzero += c.edge && i < width * heads && result[i] != 0.0f;
+            const double err = double(result[i]) - reference[i];
+            sum_err += err * err;
+            max_err = std::max(max_err, float(std::abs(err)));
+        }
+        GGML_ASSERT(sum_ref > 0);
+        const double nmse = nonfinite == 0 ? sum_err / sum_ref : std::numeric_limits<double>::infinity();
+        const bool ok = nonfinite == 0 && empty_nonzero == 0 && max_err <= 0.008f && nmse <= 5e-4;
+        std::printf("KV=%d queries=%d adversarial=%d acc=%s reference=%s max_finite_abs=%.8g nmse=%.8g "
+                    "nonfinite=%zu empty_nonzero=%zu within_bounds=%d\n", c.kv, c.queries, c.uniform,
+                    prec == GGML_PREC_F32 ? "f32" : "f16", cpu ? "cpu" : "vulkan-f32", double(max_err), nmse,
+                    nonfinite, empty_nonzero, ok);
+        GGML_ASSERT(prec != GGML_PREC_F32 || ok);
+    }
+}
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -218,6 +260,33 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(backend);
     if (cpu_only) {
         ggml_backend_cpu_set_n_threads(backend, 6);
+    }
+    const bool check_acc = argc == 3 && std::strcmp(argv[2], "check-accumulation") == 0;
+    const bool time_acc = argc == 3 && std::strcmp(argv[2], "time-accumulation") == 0;
+    if (check_acc || time_acc) {
+        GGML_ASSERT(!cpu_only);
+        if (check_acc) {
+            auto cpu = ggml_backend_cpu_init();
+            GGML_ASSERT(cpu);
+            ggml_backend_cpu_set_n_threads(cpu, 6);
+            compare_accumulation(backend, cpu, {2048, 67, 19, true, GGML_PREC_F32, true});
+            compare_accumulation(backend, cpu, {8192, 256, 91, true, GGML_PREC_F32, true});
+            ggml_backend_free(cpu);
+            compare_accumulation(backend, nullptr, {172288, 1024, 91, false, GGML_PREC_F32, true});
+            compare_accumulation(backend, nullptr, {172288, 1024, 91, false, GGML_PREC_F32, true, true});
+        } else {
+            for (const int kv : {8192, 65536, 172288}) {
+                test_case c{kv, 1024, 91, false, GGML_PREC_F32, true};
+                const inputs in(c);
+                for (const auto prec : {GGML_PREC_F32, GGML_PREC_F16, GGML_PREC_F16, GGML_PREC_F32}) {
+                    c.prec = prec;
+                    std::printf("acc=%s\n", prec == GGML_PREC_F32 ? "f32" : "f16");
+                    run(backend, c, in, 11, true, true);
+                }
+            }
+        }
+        ggml_backend_free(backend);
+        return 0;
     }
     const bool thresholds = argc == 3 && std::strcmp(argv[2], "thresholds") == 0;
     const bool reject_thresholds = argc == 3 && std::strcmp(argv[2], "reject-thresholds") == 0;
