@@ -349,9 +349,9 @@ compile_count_guard acquire_compile_slot() {
 }
 
 void string_to_spv_func(std::string name, std::string in_path, std::string out_path, std::map<std::string, std::string> defines, bool coopmat, bool dep_file, compile_count_guard slot) {
-    // coopmat2 and the maintenance1 GDN coopmat1 variants need SPIR-V 1.6 (vulkan1.3)
     const bool needs_spv16 = name.find("_cm2") != std::string::npos ||
-                             name.find("gated_delta_net_f32_cm1") != std::string::npos;
+                             name.find("gated_delta_net_f32_cm1") != std::string::npos ||
+                             name.find("flash_attn_f32_f16_score_transpose") != std::string::npos;
     std::string target_env = needs_spv16 ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
 
     #ifdef _WIN32
@@ -767,6 +767,13 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+#if defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
+                if (!f16acc) {
+                    string_to_spv("flash_attn_f32_f16_score_transpose", "flash_attn_cm1_flip.comp",
+                        merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"},
+                                                   {"SCORE_TRANSPOSE", "1"}}), fp16, true, false, false);
+                }
+#endif
 #endif
             }
 

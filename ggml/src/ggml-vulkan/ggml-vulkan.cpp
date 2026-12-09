@@ -1504,6 +1504,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 
 // cm2 only: selects the flash_attn_cm2 SPIR-V built with FA_BIAS_STAGE
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
+static constexpr uint32_t FA_FLAG_SCORE_TRANSPOSE = 1u << 17;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -2572,6 +2573,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (f32acc) { spv_data = flash_attn_f32_f16_flip_cm1_data;        spv_size = flash_attn_f32_f16_flip_cm1_len; }
                 else        { spv_data = flash_attn_f32_f16_flip_f16acc_cm1_data; spv_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1" : "flash_attn_f32_f16_flip_cm1";
+#if defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
+                if (fa.first.flags & FA_FLAG_SCORE_TRANSPOSE) {
+                    spv_data = flash_attn_f32_f16_score_transpose_cm1_data;
+                    spv_size = flash_attn_f32_f16_score_transpose_cm1_len;
+                    name = "flash_attn_f32_f16_score_transpose_cm1";
+                }
+#endif
             } else {
                 if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
                 else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
@@ -4960,6 +4968,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+#ifdef VK_KHR_shader_subgroup_uniform_control_flow
+        bool subgroup_uniform_control_flow = false;
+#endif
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -4974,6 +4985,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 amd_shader_core_properties2 = true;
             } else if (strcmp("VK_EXT_pipeline_robustness", properties.extensionName) == 0) {
                 pipeline_robustness = true;
+#ifdef VK_KHR_shader_subgroup_uniform_control_flow
+            } else if (strcmp(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, properties.extensionName) == 0) {
+                subgroup_uniform_control_flow = true;
+#endif
             } else if (strcmp("VK_EXT_subgroup_size_control", properties.extensionName) == 0) {
                 device->subgroup_size_control = true;
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -5328,6 +5343,14 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 #endif
 
+#ifdef VK_KHR_shader_subgroup_uniform_control_flow
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR subgroup_control_flow_features {};
+        subgroup_control_flow_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR;
+        if (subgroup_uniform_control_flow) {
+            last_struct->pNext = (VkBaseOutStructure *)&subgroup_control_flow_features;
+            last_struct = (VkBaseOutStructure *)&subgroup_control_flow_features;
+        }
+#endif
         VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV coopmat2_decode_vector_features {};
         coopmat2_decode_vector_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES_NV;
         if (coopmat2_decode_vector_support) {
@@ -5523,6 +5546,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 #endif
 
+#ifdef VK_KHR_shader_subgroup_uniform_control_flow
+        device->subgroup_uniform_control_flow = subgroup_uniform_control_flow && subgroup_control_flow_features.shaderSubgroupUniformControlFlow;
+        if (subgroup_uniform_control_flow) {
+            device_extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
+        }
+#endif
         if (coopmat2_support) {
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
             if (coopmat2_features.cooperativeMatrixWorkgroupScope &&
@@ -10010,6 +10039,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_epilogue) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_EPILOGUE;
     }
+    bool score_transpose = false;
+#if defined(GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT)
+    static const char * score_transpose_flag = getenv("GGML_VK_TRY_MAJORANA_SCORE_TRANSPOSE");
+    score_transpose = score_transpose_flag && strcmp(score_transpose_flag, "1") == 0 && far_epilogue &&
+        tuning_params.path == FA_COOPMAT1 && tuning_params.block_rows == 64 && tuning_params.subgroup_size == 64 &&
+        HSK == 128 && HSV == 128 && k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+        ctx->device->coopmat_m1_get_coordinate && ctx->device->subgroup_uniform_control_flow &&
+        ctx->device->driver_id == vk::DriverId::eMesaRadv &&
+        ctx->device->properties.deviceID == 0x747e && ctx->device->properties.driverVersion == VK_MAKE_VERSION(26, 3, 1);
+    if (score_transpose) {
+        fa_pipeline_state.flags |= FA_FLAG_SCORE_TRANSPOSE;
+    }
+#endif
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10154,8 +10196,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
     if (trace_stage_q4 && thresholds) {
-        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d\n",
-                KV, (long long) neq1, Br, Bc, split_k, far_epilogue);
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d score_transpose=%d\n",
+                KV, (long long) neq1, Br, Bc, split_k, far_epilogue, score_transpose);
     }
 
     if (xe_fa_opt) {

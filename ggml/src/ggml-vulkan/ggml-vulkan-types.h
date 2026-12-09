@@ -815,6 +815,7 @@ struct vk_device_struct {
     bool coopmat_m1_conversions {};
     bool coopmat_m1_per_element_ops {};
     bool coopmat_m1_get_coordinate {};
+    bool subgroup_uniform_control_flow {};
     bool coopmat_support_16x16x16_f16acc {};
     bool coopmat_support_16x8x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
