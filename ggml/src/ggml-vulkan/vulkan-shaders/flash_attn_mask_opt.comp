@@ -8,11 +8,13 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 128;
 layout (constant_id = 1) const uint NUM_SUBGROUPS = 4;
 layout (constant_id = 2) const uint Br = 32;
 layout (constant_id = 3) const uint Bc = 32;
+layout (constant_id = 4) const bool CAUSAL_THRESHOLDS = false;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {float16_t data_a[];};
 layout (binding = 0) readonly buffer Av4 {f16vec4 data_av4[];};
+layout (binding = 0) readonly buffer T {uint first_row[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
 
 layout (push_constant) uniform parameter {
@@ -88,6 +90,33 @@ void loadvec4(inout uint result, const uint i0, const uint i1, const uint i2, co
     }
 }
 
+shared uint causal_codes[NUM_SUBGROUPS];
+
+void summarize_thresholds() {
+    const uint lo = gl_WorkGroupID.y * Br;
+    const uint hi = min(lo + Br, nem1);
+    uint codes = 0;
+    for (uint tile = gl_SubgroupID; tile < 16; tile += NUM_SUBGROUPS) {
+        const uint col = (gl_WorkGroupID.x * 16 + tile) * Bc + gl_SubgroupInvocationID;
+        const bool valid = gl_SubgroupInvocationID < Bc && col < nem0;
+        const uint first = valid ? first_row[col] : nem1;
+        const uint earliest = subgroupMin(first);
+        const uint latest = subgroupMax(valid ? first : 0u);
+        const uint code = earliest >= hi ? MASK_OPT_ALL_NEG_INF : latest <= lo ? MASK_OPT_ALL_ZERO : 0u;
+        codes |= code << (2 * tile);
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        causal_codes[gl_SubgroupID] = codes;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        uint result = 0;
+        for (uint sg = 0; sg < NUM_SUBGROUPS; ++sg) {
+            result |= causal_codes[sg];
+        }
+        data_d[gl_WorkGroupID.x + gl_WorkGroupID.y * nbd1] = result;
+    }
+}
 // For each Br x Bc block of the mask (input) buffer, read all values and check
 // if it's all -inf or all zero. Write out a two-bit code indicating which it is
 // (or zero for neither). Each workgroup processes 16 tiles and writes out a
@@ -96,6 +125,10 @@ void loadvec4(inout uint result, const uint i0, const uint i1, const uint i2, co
 // TODO: This is a lot of work per workgroup, might make sense to split this into
 // more workgroups in the future.
 void main() {
+    if (CAUSAL_THRESHOLDS) {
+        summarize_thresholds();
+        return;
+    }
     // Each workgroup handles a row
     const uint tid = gl_LocalInvocationIndex;
     const uint i0 = gl_WorkGroupID.x;

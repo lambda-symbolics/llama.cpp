@@ -9742,6 +9742,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(!dst->src[3] || dst->src[3]->type == GGML_TYPE_F16);
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst) ||
             ggml_flash_attn_ext_bias_has_positions(dst));
     switch (ggml_prec_get_acc(dst)) {

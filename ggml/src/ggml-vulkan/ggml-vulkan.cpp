@@ -3864,8 +3864,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     for (auto &it : device->pipeline_fa_mask_opt) {
-        auto BrBc = it.first;
-        ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
+        const auto [Br, Bc, thresholds] = it.first;
+        ggml_vk_create_pipeline(device, it.second, thresholds ? "fa_causal_thresholds_opt" : "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, Br, Bc, thresholds}, 1, true, true, device->subgroup_size);
     }
 
     {
@@ -9578,6 +9578,55 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 static constexpr uint32_t FA_FLAG_QUERY_ROWS = 1024;
 static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
+static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
+
+static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
+    return t->nb[0] == ggml_type_size(t->type) &&
+           t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
+           t->nb[1] == t->nb[2] * t->ne[2] &&
+           (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
+}
+
+static bool vk_fa_staging_fits(const vk_device & device, const vk_pipeline & pack_k, const vk_pipeline & pack_v,
+        uint64_t k_nel, uint64_t v_nel, uint64_t k_bytes, uint64_t v_bytes, uint64_t total_bytes, bool copy_dense_kv) {
+    const auto pack_fits = [&](const vk_pipeline & pack, uint64_t n_el) {
+        return pack && CEIL_DIV(n_el, pack->wg_denoms[0]) <= device->properties.limits.maxComputeWorkGroupCount[0];
+    };
+    return k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
+           k_bytes <= device->properties.limits.maxStorageBufferRange && v_bytes <= device->properties.limits.maxStorageBufferRange &&
+           total_bytes <= device->max_buffer_size && total_bytes <= device->max_memory_allocation_size &&
+           (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel)));
+}
+
+static bool vk_fa_supports_thresholds(const vk_device & device, const ggml_tensor * op) {
+    const auto * q = op->src[0];
+    const auto * k = op->src[1];
+    const auto * v = op->src[2];
+    const auto * first = op->src[3];
+    static const bool stage_q4 = getenv("GGML_VK_TRY_MAJORANA_STAGE_Q4") != nullptr;
+    if (!stage_q4 || device->architecture != AMD_RDNA3 || !device->subgroup_arithmetic || !device->subgroup_require_full_support ||
+            (device->subgroup_size != 32 && device->subgroup_size != 64) || device->coopmat2 ||
+            op->src[5] || ggml_get_op_params_i32(op, 4) != 0 || ggml_get_op_params_f32(op, 1) != 0.0f ||
+            !ggml_flash_attn_ext_bias_has_positions(op) || op->src[6]->ne[0] != 1025 ||
+            q->ne[0] != 128 || q->ne[1] < 64 || q->ne[1] > 1024 || q->ne[2] != 24 || q->ne[3] != 1 ||
+            q->type != GGML_TYPE_F32 || q->nb[0] != sizeof(float) || q->nb[1] % (8 * sizeof(float)) != 0 ||
+            k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q4_0 ||
+            k->ne[0] != 128 || v->ne[0] != 128 || k->ne[2] != 8 || v->ne[2] != 8 || k->ne[3] != 1 || v->ne[3] != 1 ||
+            k->ne[1] <= 1280 || k->ne[1] > UINT32_MAX || k->ne[1] % 32 != 0 || v->ne[1] != k->ne[1] ||
+            !vk_fa_is_dense_kv_cache(k) || !vk_fa_is_dense_kv_cache(v) ||
+            !ggml_is_contiguous(first) || first->ne[0] != k->ne[1] || ggml_n_dims(first) != 1) {
+        return false;
+    }
+    const bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(op));
+    const auto tp = get_fa_tuning_params(device, 128, 128, q->ne[1], k->ne[1], GGML_TYPE_F16, GGML_TYPE_F16, f32acc, 3, false);
+    const uint64_t n_el = uint64_t(k->ne[1]) * 128 * 8;
+    const uint64_t n_bytes = n_el * sizeof(ggml_fp16_t);
+    const uint64_t total_bytes = ROUNDUP_POW2(n_bytes, device->properties.limits.minStorageBufferOffsetAlignment) + n_bytes;
+    return tp.path == FA_COOPMAT1 && tp.flip_direct && tp.block_cols == 32 &&
+           vk_fa_staging_fits(device, device->pipeline_dequant_transpose[k->type], device->pipeline_dequant_transpose[v->type],
+                              n_el, n_el, n_bytes, n_bytes, total_bytes, false);
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9599,8 +9648,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     const bool query_rows = dst->op == GGML_OP_FLASH_ATTN_QUERY_ROWS;
     const ggml_tensor * rows = query_rows ? dst->src[5] : nullptr;
+    const bool thresholds = mask && mask->type == GGML_TYPE_I32;
+    GGML_ASSERT(!thresholds || (dst->op == GGML_OP_FLASH_ATTN_EXT && vk_fa_supports_thresholds(ctx->device, dst)));
     const uint32_t nem0 = mask ? mask->ne[0] : 0;
-    const uint32_t nem1 = rows ? rows->ne[1] : mask ? mask->ne[1] : 0;
+    const uint32_t nem1 = thresholds ? neq1 : rows ? rows->ne[1] : mask ? mask->ne[1] : 0;
     const uint32_t nem2 = rows ? rows->ne[2] : mask ? mask->ne[2] : 0;
     const uint32_t nem3 = rows ? rows->ne[3] : mask ? mask->ne[3] : 0;
 
@@ -9647,12 +9698,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
 
     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
-    auto is_dense_kv_cache = [](const ggml_tensor * t) {
-        return t->nb[0] == ggml_type_size(t->type) &&
-               t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
-               t->nb[1] == t->nb[2] * t->ne[2] &&
-               (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
-    };
     const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
     const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
     const bool kv_raw = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && k->type == v->type;
@@ -9694,9 +9739,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool copy_dense_kv = kv_raw_strided && !kv_rows;
     vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
     vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
-    auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
-        return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
-    };
     const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
@@ -9718,13 +9760,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool q4_kv = k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0;
     const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 && !gather_q8 &&
                                 (!q4_kv || stage_q4) &&
-                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
-                                k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
-                                k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                dequant_kv_sz <= ctx->device->max_buffer_size &&
-                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
-                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
+                                vk_fa_is_dense_kv_cache(k) && vk_fa_is_dense_kv_cache(v) &&
+                                vk_fa_staging_fits(ctx->device, pack_k, pack_v, k_nel, v_nel, k_sz, v_sz, dequant_kv_sz, copy_dense_kv) &&
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
@@ -9880,13 +9917,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+    GGML_ASSERT(!thresholds || (use_dequant_kv && !use_sparse && aligned && gqa_ratio == 1 && tuning_params.flip_direct && tuning_params.block_cols == 32));
+    bool use_mask_opt = thresholds || (mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+                          && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256));
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr || query_rows, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok);
     if (bias_positions) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_POSITIONS;
+    }
+    if (thresholds) {
+        fa_pipeline_state.flags |= FA_FLAG_CAUSAL_THRESHOLDS;
     }
     static const char * far_bias_flag = getenv("GGML_VK_TRY_MAJORANA_FAR_BIAS");
     const bool far_bias = far_bias_flag != nullptr && strcmp(far_bias_flag, "1") == 0 &&
@@ -10039,6 +10080,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         fprintf(stderr, "Vulkan Q4 stage: kv=%u queries=%lld path=%d flip=%d staged=%d gqa_tok=%u mask_opt=%d split_k=%u Br=%u Bc=%u f32acc=%d far_bias=%d\n",
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
+    if (trace_stage_q4 && thresholds) {
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u\n",
+                KV, (long long) neq1, Br, Bc, split_k);
+    }
 
     if (xe_fa_opt) {
         // Bypass mask_opt and split_k buffer grow when they are not in use
@@ -10077,11 +10122,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         {
             std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
             auto &pipelines = ctx->device->pipeline_fa_mask_opt;
-            auto it = pipelines.find({Br, Bc});
+            const auto key = std::make_tuple(Br, Bc, thresholds);
+            auto it = pipelines.find(key);
             if (it != pipelines.end()) {
                 pipeline_fa_mask_opt = it->second;
             } else {
-                pipelines[{Br, Bc}] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
+                pipelines[key] = pipeline_fa_mask_opt = std::make_shared<vk_pipeline_struct>();
             }
         }
         assert(pipeline_fa_mask_opt);
@@ -18184,7 +18230,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
-                    return false;
+                    return op->src[3]->type == GGML_TYPE_I32 && vk_fa_supports_thresholds(device, op);
                 }
                 auto fa_kv_ok = [](ggml_type t) {
                     switch (t) {
@@ -18888,8 +18934,22 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+static bool ggml_backend_vk_dev_set_fa_causal_thresholds(ggml_backend_dev_t dev, ggml_tensor * op, ggml_tensor * first) {
+    if (op->op != GGML_OP_FLASH_ATTN_EXT || op->src[3] || !first || first->type != GGML_TYPE_I32) {
+        return false;
+    }
+    op->src[3] = first;
+    if (ggml_backend_vk_device_supports_op(dev, op)) {
+        return true;
+    }
+    op->src[3] = nullptr;
+    return false;
+}
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_set_fa_causal_thresholds") == 0) {
+        return (void *) ggml_backend_vk_dev_set_fa_causal_thresholds;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;

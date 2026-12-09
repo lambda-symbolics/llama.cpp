@@ -27,6 +27,9 @@ layout (binding = 1) readonly buffer KF4 {FLOAT_TYPEV4 data_kf4[];};
 layout (binding = 2) readonly buffer VU {uvec4 data_vu[];};
 layout (binding = 2) readonly buffer VF4 {FLOAT_TYPEV4 data_vf4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 3) readonly buffer T {uint32_t first_row[];};
+
+const bool CAUSAL_THRESHOLDS = (Flags & 32768) != 0;
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
@@ -388,8 +391,13 @@ void main() {
         }
 
         if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
-            const uint32_t moff = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
-            if (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO) {
+            if (CAUSAL_THRESHOLDS && mask_bits != MASK_OPT_ALL_ZERO) {
+                const uint32_t col = j * Bc + lc * FL_CPL;
+                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                    bv[k] += myrow >= first_row[col + k] ? 0.0 : uintBitsToFloat(0xff800000u);
+                }
+            } else if (!CAUSAL_THRESHOLDS && (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO)) {
+                const uint32_t moff = m_offset + myrow * KV + j * Bc + lc * FL_CPL;
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     bv[k] += float(data_m[moff + k]);
                 }
