@@ -18935,16 +18935,19 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
 }
 
 static bool ggml_backend_vk_dev_set_fa_causal_thresholds(ggml_backend_dev_t dev, ggml_tensor * op, ggml_tensor * first) {
-    if (op->op != GGML_OP_FLASH_ATTN_EXT || op->src[3] || !first || first->type != GGML_TYPE_I32) {
+    if (op->op != GGML_OP_FLASH_ATTN_EXT || !op->src[3] || op->src[3]->type != GGML_TYPE_F16 ||
+            !first || first->type != GGML_TYPE_I32) {
         return false;
     }
+    auto * dense = op->src[3];
     op->src[3] = first;
     if (ggml_backend_vk_device_supports_op(dev, op)) {
         return true;
     }
-    op->src[3] = nullptr;
+    op->src[3] = dense;
     return false;
 }
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_set_fa_causal_thresholds") == 0) {

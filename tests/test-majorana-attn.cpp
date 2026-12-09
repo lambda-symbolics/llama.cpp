@@ -109,13 +109,13 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     auto * q = ggml_permute(ctx, q_storage, 0, 2, 1, 3);
     auto * k = ggml_permute(ctx, k_storage, 0, 2, 1, 3);
     auto * v = ggml_permute(ctx, v_storage, 0, 2, 1, 3);
-    auto * mask = use_thresholds ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.kv) :
-        ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c.kv, c.queries);
+    auto * dense = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c.kv, c.queries);
+    auto * mask = use_thresholds ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.kv) : dense;
     auto * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bins, heads, c.queries);
     auto * indices = use_positions ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.kv + c.queries) :
         ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.kv, c.queries);
     auto * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads);
-    auto * out = ggml_flash_attn_ext(ctx, q, k, v, use_thresholds ? nullptr : mask, 1.0f / std::sqrt(float(width)), 0.0f, 0.0f);
+    auto * out = ggml_flash_attn_ext(ctx, q, k, v, dense, 1.0f / std::sqrt(float(width)), 0.0f, 0.0f);
     ggml_flash_attn_ext_set_sinks(out, sinks);
     if (use_positions) {
         ggml_flash_attn_ext_set_bias_positions(out, bias, indices);
@@ -132,7 +132,7 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
         const bool accepted = set_thresholds && set_thresholds(dev, out, mask);
         GGML_ASSERT(accepted != reject_thresholds);
         if (reject_thresholds) {
-            GGML_ASSERT(!out->src[3]);
+            GGML_ASSERT(out->src[3] == dense);
             ggml_free(ctx);
             return {};
         }
@@ -141,8 +141,12 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     GGML_ASSERT(ggml_backend_supports_op(backend, out));
     auto * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
-    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
-    GGML_ASSERT(buffer);
+    for (auto * input : {q_storage, k_storage, v_storage, mask, bias, indices, sinks}) {
+        ggml_set_input(input);
+    }
+    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    GGML_ASSERT(alloc && ggml_gallocr_alloc_graph(alloc, graph));
+    GGML_ASSERT(!use_thresholds || !dense->buffer);
     ggml_backend_tensor_set(q_storage, in.q.data(), 0, ggml_nbytes(q_storage));
     ggml_backend_tensor_set(k_storage, in.k.data(), 0, ggml_nbytes(k_storage));
     ggml_backend_tensor_set(v_storage, in.v.data(), 0, ggml_nbytes(v_storage));
@@ -168,7 +172,7 @@ std::vector<float> run(ggml_backend_t backend, test_case c, const inputs & in, i
     }
     std::vector<float> output(ggml_nelements(out));
     ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
-    ggml_backend_buffer_free(buffer);
+    ggml_gallocr_free(alloc);
     ggml_free(ctx);
     return output;
 }
