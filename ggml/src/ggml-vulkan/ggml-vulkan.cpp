@@ -9701,6 +9701,7 @@ static constexpr uint32_t FA_FLAG_BIAS_POSITIONS = 2048;
 static constexpr uint32_t FA_FLAG_FAR_BIAS = 4096;
 static constexpr uint32_t FA_FLAG_CAUSAL_THRESHOLDS = 32768;
 static constexpr uint32_t FA_FLAG_FAR_EPILOGUE = 65536;
+static constexpr uint32_t FA_FLAG_WAVE_QUERY_PANELS = 131072;
 
 static bool vk_fa_is_dense_kv_cache(const ggml_tensor * t) {
     return t->nb[0] == ggml_type_size(t->type) &&
@@ -10065,6 +10066,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (far_epilogue) {
         fa_pipeline_state.flags |= FA_FLAG_FAR_EPILOGUE;
     }
+    static const char * wave_query_panels_flag = getenv("GGML_VK_TRY_MAJORANA_WAVE_QUERY_PANELS");
+    const bool wave_query_panels = wave_query_panels_flag && strcmp(wave_query_panels_flag, "1") == 0 &&
+                                  far_epilogue && tuning_params.path == FA_COOPMAT1 &&
+                                  k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
+                                  HSK == 128 && HSV == 128 && tuning_params.block_rows == 64 &&
+                                  tuning_params.row_split == 4 && tuning_params.workgroup_size == 256 &&
+                                  fa_pipeline_state.subgroup_size == 64;
+    if (wave_query_panels) {
+        // Keep the four LDS panels and the 64-row mask tile. Each wave computes two panels.
+        fa_pipeline_state.flags |= FA_FLAG_WAVE_QUERY_PANELS;
+        fa_pipeline_state.workgroup_size = 128;
+    }
     if (query_rows) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && gqa_ratio == qk_ratio && gqa_tok == 1);
         fa_pipeline_state.flags |= FA_FLAG_QUERY_ROWS;
@@ -10211,6 +10224,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (trace_stage_q4 && thresholds) {
         fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d\n",
                 KV, (long long) neq1, Br, Bc, split_k, far_epilogue);
+        fprintf(stderr, "Vulkan Majorana query panels: kv=%u queries=%lld subgroup=%u workgroup=%u panels=%u\n",
+                KV, (long long) neq1, fa_pipeline_state.subgroup_size, fa_pipeline_state.workgroup_size,
+                wave_query_panels ? 2u : 1u);
     }
 
     if (xe_fa_opt) {
