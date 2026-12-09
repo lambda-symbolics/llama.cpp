@@ -289,10 +289,11 @@ struct vk_matmul_pipeline_key {
     bool f16acc;
     bool stream_k = false;
     bool qwen_bn16 = false; // Exact-shape routed trial, separate from the default tiles.
+    bool bias_sub = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, qwen_bn16)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.qwen_bn16);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, qwen_bn16, bias_sub)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.qwen_bn16, o.bias_sub);
     }
 };
 
@@ -1419,6 +1420,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_majorana_situ {};
     bool fused_majorana_depth_mix {};
+    bool fused_majorana_bias_sub {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

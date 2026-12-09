@@ -617,6 +617,13 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 
             if (!coopmat2) {
                 string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+                if (tname == "f32" && coopmat && !f16acc && matmul_id_type == MatMulIdType::NONE) {
+                    string_to_spv("majorana_bias_sub", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {
+                        {"DATA_A_F32", "1"}, {"LOAD_VEC_A", load_vec}, {"LOAD_VEC_B", load_vec},
+                        {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"},
+                        {"D_TYPE", "float"}, {"MAJORANA_BIAS_SUB", "1"},
+                    }), fp16, coopmat);
+                }
             }
             continue;
         }

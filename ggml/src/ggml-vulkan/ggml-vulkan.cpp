@@ -3007,6 +3007,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool rdna4 = device->architecture == AMD_RDNA4;
 
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     matmul_f32_f32_cm1_len,     matmul_f32_f32_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
+        const char * try_bias_sub = getenv("GGML_VK_TRY_MAJORANA_BIAS_SUB");
+        if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.deviceID == 0x747e &&
+                try_bias_sub && strcmp(try_bias_sub, "1") == 0) {
+            cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false, false, false, true}, tc_mm,
+                "majorana_bias_sub", majorana_bias_sub_cm1_len, majorana_bias_sub_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+        }
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     matmul_f32_f16_cm1_len,     matmul_f32_f16_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", matmul_f16_f16acc_cm1_len, matmul_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -8729,6 +8735,25 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context & subct
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {buf(top_k), buf(score), buf(blocks), buf(extra), buf(dst)}, pc,
                              {uint32_t(dst->ne[1]), uint32_t(dst->ne[2]), uint32_t(dst->ne[3])});
+}
+static void ggml_vk_majorana_bias_sub(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                      const ggml_tensor * mm, const ggml_tensor * dst) {
+    const auto * a = mm->src[0];
+    const auto * b = mm->src[1];
+    const uint32_t m = dst->ne[0], n = dst->ne[1], k = a->ne[0], batch = dst->ne[2];
+    const auto & map = ctx->device->pipeline_matmul.at({GGML_TYPE_F32, GGML_TYPE_F32, false, false, false, false, true});
+    const auto align = ggml_vk_guess_matmul_pipeline_align_map(ctx, map, m, n, false);
+    auto pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, map, m, n, k == ggml_vk_align_size(k, align), false);
+    vk_mat_mat_push_constants pc = {
+        m, n, k, k, k, m, m*k, n*k, m*n, 0, batch, k, 1, batch, batch, 1, n,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    init_pushconst_fastdiv(pc);
+    const auto output = ggml_vk_tensor_subbuffer(ctx, dst);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {ggml_vk_tensor_subbuffer(ctx, a), ggml_vk_tensor_subbuffer(ctx, b), output,
+         ggml_vk_tensor_subbuffer(ctx, dst->src[1])}, pc, {m, n, batch});
 }
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
@@ -15181,7 +15206,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
-        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+        if (ctx->fused_majorana_bias_sub) {
+            ggml_vk_majorana_bias_sub(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else {
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+        }
 
         break;
     case GGML_OP_MUL_MAT_ID:
@@ -16123,6 +16152,74 @@ static bool ggml_vk_majorana_depth_mix_buffers(const ggml_backend_vk_context * c
     }
     return !ggml_vk_tensors_overlap(states, dst, false) && !ggml_vk_tensors_overlap(scores, dst, false);
 }
+static constexpr ggml_op majorana_bias_sub_pattern[] = {GGML_OP_MUL_MAT, GGML_OP_SUB};
+
+static bool ggml_vk_majorana_bias_sub_enabled(const ggml_backend_vk_context * ctx) {
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    GGML_UNUSED(ctx);
+    return false;
+#else
+    return !ctx->device->disable_fusion && !ctx->device->disable_graph_optimize &&
+        ctx->device->pipeline_matmul.count({GGML_TYPE_F32, GGML_TYPE_F32, false, false, false, false, true}) != 0;
+#endif
+}
+
+static bool ggml_vk_can_fuse_majorana_bias_sub(const ggml_cgraph * graph, int i, int j) {
+    if (i < 0 || j >= graph->n_nodes || graph->nodes[i]->op != GGML_OP_MUL_MAT || graph->nodes[j]->op != GGML_OP_SUB) {
+        return false;
+    }
+    const int nodes[] = {i, j};
+    if (!ggml_can_fuse_subgraph_ext(graph, nodes, 2, majorana_bias_sub_pattern, &j, 1)) {
+        return false;
+    }
+    const auto * mm = graph->nodes[i];
+    const auto * dst = graph->nodes[j];
+    const auto * a = mm->src[0];
+    const auto * b = mm->src[1];
+    const auto * sinks = dst->src[1];
+    if (dst->src[0] != mm || !a || !b || !sinks || mm->view_src || dst->view_src ||
+            !ggml_are_same_shape(mm, dst)) {
+        return false;
+    }
+    for (const auto * t : {a, b, sinks, mm, dst}) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[3] != 1) {
+            return false;
+        }
+    }
+    for (int s = 2; s < GGML_MAX_SRC; ++s) {
+        if (mm->src[s] || dst->src[s]) {
+            return false;
+        }
+    }
+    return a->ne[0] == 16 && a->ne[1] == 1025 && a->ne[2] == 1 &&
+        b->ne[0] == 16 && b->ne[1] == 24 && b->ne[2] == 1024 &&
+        sinks->ne[0] == 1 && sinks->ne[1] == 24 && sinks->ne[2] == 1024 &&
+        dst->ne[0] == 1025 && dst->ne[1] == 24 && dst->ne[2] == 1024;
+}
+
+static bool ggml_vk_majorana_bias_sub_buffers(ggml_backend_vk_context * ctx, const ggml_tensor * mm, ggml_tensor * dst) {
+    const auto & limits = ctx->device->properties.limits;
+    const auto & map = ctx->device->pipeline_matmul.at({GGML_TYPE_F32, GGML_TYPE_F32, false, false, false, false, true});
+    auto pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, map, dst->ne[0], dst->ne[1], false, false);
+    if (CEIL_DIV(dst->ne[0], pipeline->wg_denoms[0]) > limits.maxComputeWorkGroupCount[0] ||
+        CEIL_DIV(dst->ne[1], pipeline->wg_denoms[1]) > limits.maxComputeWorkGroupCount[1] ||
+        dst->ne[2] > limits.maxComputeWorkGroupCount[2]) {
+        return false;
+    }
+    for (const ggml_tensor * t : {mm->src[0], mm->src[1], dst->src[1], dst}) {
+        if (!t->data || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
+                get_misalign_bytes(ctx, t) != 0) {
+            return false;
+        }
+        const auto sub = ggml_vk_tensor_subbuffer(ctx, t);
+        if (sub.offset > sub.buffer->size || sub.size > sub.buffer->size - sub.offset ||
+                sub.size > limits.maxStorageBufferRange || (t != dst && ggml_vk_tensors_overlap(t, dst, false))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static constexpr std::initializer_list<ggml_op> majorana_situ_pattern = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY,
     GGML_OP_SCALE, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_MUL,
@@ -17132,6 +17229,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_majorana_situ = false;
         ctx->fused_majorana_depth_mix = false;
+        ctx->fused_majorana_bias_sub = false;
+        const bool bias_sub = ggml_vk_majorana_bias_sub_enabled(ctx) && ggml_vk_can_fuse_majorana_bias_sub(cgraph, i, i + 1);
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -17188,6 +17287,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (bias_sub && ggml_vk_majorana_bias_sub_buffers(ctx, cgraph->nodes[i], cgraph->nodes[i + 1])) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_majorana_bias_sub = true;
+                fusion_string = "MAJORANA_BIAS_SUB";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_majorana_depth_mix_enabled(ctx) && ggml_vk_can_fuse_majorana_depth_mix(cgraph, i) &&
                        ggml_vk_majorana_depth_mix_buffers(ctx, cgraph->nodes + i)) {
                 ctx->num_additional_fused_ops = 1;
@@ -17397,6 +17501,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_majorana_situ = false;
                 ctx->fused_majorana_depth_mix = false;
+                ctx->fused_majorana_bias_sub = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17669,6 +17774,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
 
+        const auto bias_sub_at = [&](int start) {
+            return start >= first_unused && ggml_vk_majorana_bias_sub_enabled(ctx) &&
+                ggml_vk_can_fuse_majorana_bias_sub(graph, start, start + 1);
+        };
+        if (bias_sub_at(first_unused) && keep_pattern({GGML_OP_MUL_MAT, GGML_OP_SUB})) {
+            continue;
+        }
         const auto depth_mix_at = [&](int start) {
             return ggml_vk_majorana_depth_mix_enabled(ctx) && start >= first_unused &&
                     match_pattern(majorana_depth_mix_order, start) &&
@@ -17714,6 +17826,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
                 depth_mix_at(j - 1) || depth_mix_at(j - 2) ||
+                bias_sub_at(j) || bias_sub_at(j - 1) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
@@ -17950,6 +18063,33 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
     }
 
+    if (ggml_vk_majorana_bias_sub_enabled(ctx)) {
+        for (int j = 1; j < graph->n_nodes; ++j) {
+            auto * dst = graph->nodes[j];
+            if (dst->op != GGML_OP_SUB || !dst->src[0] || dst->src[0]->op != GGML_OP_MUL_MAT) {
+                continue;
+            }
+            // Move the bias projection after the sink projection and reshape if they are independent.
+            const int begin = std::max(0, j - 4);
+            auto ** mm_pos = std::find(graph->nodes + begin, graph->nodes + j, dst->src[0]);
+            if (mm_pos == graph->nodes + j || !ggml_vk_can_fuse_majorana_bias_sub(graph, int(mm_pos - graph->nodes), j)) {
+                continue;
+            }
+            auto * mm = *mm_pos;
+            const auto * sinks = dst->src[1];
+            const auto * sink_base = sinks->view_src ? sinks->view_src : sinks;
+            const auto can_move_after = [&](const ggml_tensor * node) {
+                return (is_empty(node) || (node == sink_base && node->op == GGML_OP_MUL_MAT)) &&
+                    !is_src_of(node, mm) && !is_src_of(mm, node);
+            };
+            if (!std::all_of(mm_pos + 1, graph->nodes + j, can_move_after)) {
+                continue;
+            }
+            std::rotate(mm_pos, mm_pos + 1, graph->nodes + j);
+            params->add_alloc_dep(params->user_data, mm->src[0], dst);
+            params->add_alloc_dep(params->user_data, mm->src[1], dst);
+        }
+    }
     if (ggml_vk_majorana_depth_mix_enabled(ctx)) {
         for (int i = 0; i + 1 < graph->n_nodes; ++i) {
             if (ggml_vk_can_fuse_majorana_depth_mix(graph, i)) {

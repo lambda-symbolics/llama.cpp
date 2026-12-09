@@ -124,7 +124,9 @@ layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[]
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
-#ifndef MUL_MAT_ID
+#if defined(MAJORANA_BIAS_SUB)
+layout (binding = 3) readonly buffer SinkLogits { float sink_logits[]; };
+#elif !defined(MUL_MAT_ID)
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #endif
 
@@ -542,6 +544,22 @@ void main() {
 #else
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef MAJORANA_BIAS_SUB
+            const uint row = dr + cm_row * TM;
+            const uint col_base = dc + cm_col * TN;
+            if (row < p.M && col_base < p.N) {
+                coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+                    const uint head = col_base + col + store_c;
+                    if (row + store_r < p.M && head < p.N) {
+                        const float projected = coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r];
+                        data_d[offsets + head * p.stride_d + row + store_r] = projected - sink_logits[batch_idx * p.N + head];
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+#else
             coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
             if (stream_k) {
                 if (stream_k_store_scratch) {
@@ -579,6 +597,7 @@ void main() {
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
             }
+#endif
         }
     }
 #endif // MUL_MAT_ID
