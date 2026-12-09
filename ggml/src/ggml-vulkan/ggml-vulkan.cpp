@@ -16755,9 +16755,70 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+static void ggml_vk_trace_majorana_situ(const ggml_cgraph * graph) {
+    static const char * flag = getenv("GGML_VK_TRACE_MAJORANA_SITU");
+    if (!flag || strcmp(flag, "1") != 0) {
+        return;
+    }
+
+    const auto is_situ_output = [](const ggml_tensor * t) {
+        return t->ne[2] == 1024 && strncmp(t->name, "ffn_moe_situ-", sizeof("ffn_moe_situ-") - 1) == 0;
+    };
+    const auto end = graph->nodes + graph->n_nodes;
+    const auto first = std::find_if(graph->nodes, end, is_situ_output);
+    if (first == end) {
+        return;
+    }
+    static std::atomic<bool> traced { false };
+    if (traced.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+
+    std::unordered_map<const ggml_tensor *, int> index;
+    std::unordered_map<const ggml_tensor *, int> uses;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        index.emplace(graph->nodes[i], i);
+        for (const auto * src : graph->nodes[i]->src) {
+            if (src) {
+                ++uses[src];
+            }
+        }
+    }
+    const auto at = [&](const ggml_tensor * t) {
+        const auto it = index.find(t);
+        return it == index.end() ? -1 : it->second;
+    };
+    const auto trace = [&](const auto & self, const ggml_tensor * t, int depth) -> void {
+        if (!t) {
+            return;
+        }
+        fprintf(stderr, "SiTU node=%d op=%s type=%s ne=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu,%zu src=%d,%d,%d view=%d+%zu flags=%x uses=%d",
+                at(t), ggml_op_desc(t), ggml_type_name(t->type),
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                t->nb[0], t->nb[1], t->nb[2], t->nb[3], at(t->src[0]), at(t->src[1]), at(t->src[2]),
+                at(t->view_src), t->view_offs, (unsigned) t->flags, uses[t]);
+        if (t->op == GGML_OP_SCALE) {
+            fprintf(stderr, " scale=%08x,%08x", (unsigned) t->op_params[0], (unsigned) t->op_params[1]);
+        }
+        fputc('\n', stderr);
+        if (depth && (t->op == GGML_OP_MUL || t->op == GGML_OP_SCALE || t->op == GGML_OP_UNARY || t->op == GGML_OP_VIEW)) {
+            self(self, t->src[0], depth - 1);
+            self(self, t->src[1], depth - 1);
+        }
+    };
+    fprintf(stderr, "SiTU graph nodes=%d outputs=%zu\n", graph->n_nodes, (size_t) std::count_if(first, end, is_situ_output));
+    for (auto it = first; it != end; ++it) {
+        if (is_situ_output(*it)) {
+            trace(trace, *it, 6);
+        }
+    }
+    fprintf(stderr, "SiTU end\n");
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    ggml_vk_trace_majorana_situ(cgraph);
 
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
