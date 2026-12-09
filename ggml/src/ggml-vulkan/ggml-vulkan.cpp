@@ -3161,7 +3161,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            if (rdna3 && cm1_sg == 32 && itm == 16 && itn == 16 && itk == 16 && getenv("GGML_VK_TRY_MAJORANA_ROUTED_CM1") != nullptr) {
+            if (rdna3 && cm1_sg == 32 && device->coopmat_int_m == 16 && device->coopmat_int_n == 16 &&
+                    device->coopmat_int_k == 16 && getenv("GGML_VK_TRY_MAJORANA_ROUTED_CM1") != nullptr) {
                 cm1_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k,
                     "matmul_id_subgroup_q2_k_q8_1_cm1", matmul_id_subgroup_q2_k_q8_1_cm1_len, matmul_id_subgroup_q2_k_q8_1_cm1_data,
                     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
