@@ -9985,11 +9985,23 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     GGML_ASSERT(!thresholds || (use_dequant_kv && !use_sparse && aligned && gqa_ratio == 1 && tuning_params.flip_direct && tuning_params.block_cols == 32));
+    static constexpr uint32_t FA_FLAG_WAVE32_DENOMINATOR = 131072;
+    static const char * wave32_flag = getenv("GGML_VK_TRY_MAJORANA_WAVE32");
+    const bool wave32 = wave32_flag && strcmp(wave32_flag, "1") == 0 && thresholds && stage_q4 && f32acc &&
+                        tuning_params.path == FA_COOPMAT1 && tuning_params.block_rows == 64 && tuning_params.subgroup_size == 64 &&
+                        ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32 && ctx->device->subgroup_max_size >= 32;
+    if (wave32) {
+        tuning_params.subgroup_size = 32;
+        tuning_params.workgroup_size = tuning_params.row_split * tuning_params.subgroup_size;
+    }
     bool use_mask_opt = thresholds || (mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                           && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256));
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr || query_rows, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok);
+    if (wave32) {
+        fa_pipeline_state.flags |= FA_FLAG_WAVE32_DENOMINATOR;
+    }
     if (bias_positions) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_POSITIONS;
     }
@@ -10154,8 +10166,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
     if (trace_stage_q4 && thresholds) {
-        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d\n",
-                KV, (long long) neq1, Br, Bc, split_k, far_epilogue);
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d subgroup=%u\n",
+                KV, (long long) neq1, Br, Bc, split_k, far_epilogue, tuning_params.subgroup_size);
     }
 
     if (xe_fa_opt) {

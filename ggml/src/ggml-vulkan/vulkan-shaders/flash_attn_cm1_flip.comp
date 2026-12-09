@@ -295,6 +295,8 @@ void main() {
 
     float M = NEG_FLT_MAX_OVER_2;
     float L = 0;
+    float L_hi = 0;
+    const bool wave32_denominator = (Flags & 131072) != 0;
 
     float slope_v = 1.0;
     if (p.max_bias > 0.0f) {
@@ -430,6 +432,9 @@ void main() {
             const bool o_empty = subgroupAll(M == NEG_FLT_MAX_OVER_2);
             M = Mn;
             L *= alpha;
+            if (wave32_denominator) {
+                L_hi *= alpha;
+            }
             if (!o_empty) {
                 [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
                     fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
@@ -440,7 +445,12 @@ void main() {
         fl_sg_barrier();
         [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
             const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
-            L += pv.x + pv.y + pv.z + pv.w;
+            // Two accumulators per lane preserve the wave64 groups of eight keys.
+            if (wave32_denominator && v >= 2) {
+                L_hi += pv.x + pv.y + pv.z + pv.w;
+            } else {
+                L += pv.x + pv.y + pv.z + pv.w;
+            }
             fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
         }
         fl_sg_barrier();
@@ -467,7 +477,7 @@ void main() {
         j = jn;
     }
 
-    L = fl_row_sum(L);
+    L = fl_row_sum(wave32_denominator ? L + L_hi : L);
 
     float oscale = 1.0;
     uint32_t o_row_offset;
