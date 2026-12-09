@@ -10013,7 +10013,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     static const char * separate_p_flag = getenv("GGML_VK_TRY_MAJORANA_SEPARATE_P");
     const bool separate_p = separate_p_flag && strcmp(separate_p_flag, "1") == 0 && far_epilogue &&
-                            tuning_params.block_rows == 64 && tuning_params.subgroup_size == 32;
+                            tuning_params.block_rows == 64 &&
+                            (tuning_params.subgroup_size == 32 || tuning_params.subgroup_size == 64);
     if (separate_p) {
         fa_pipeline_state.flags |= FA_FLAG_SEPARATE_P;
     }
@@ -10161,8 +10162,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 KV, (long long) neq1, (int) tuning_params.path, tuning_params.flip, use_dequant_kv, gqa_tok, use_mask_opt, split_k, Br, Bc, f32acc, far_bias);
     }
     if (trace_stage_q4 && thresholds) {
-        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d separate_p=%d\n",
-                KV, (long long) neq1, Br, Bc, split_k, far_epilogue, separate_p);
+        fprintf(stderr, "Vulkan causal thresholds: kv=%u queries=%lld Br=%u Bc=%u split_k=%u far_epilogue=%d separate_p=%d subgroup=%u\n",
+                KV, (long long) neq1, Br, Bc, split_k, far_epilogue, separate_p, tuning_params.subgroup_size);
     }
 
     if (xe_fa_opt) {
